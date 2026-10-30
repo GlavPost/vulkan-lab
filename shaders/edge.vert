@@ -19,6 +19,7 @@ layout(std140, set = 1, binding = 0) uniform ObjectUniforms {
     vec3  albedo;
     vec3  specular;
     float shininess;
+    float emissive_strength;
 } objectUniforms;
 
 layout(location = 0) in vec3 inPosition;

@@ -19,20 +19,23 @@ layout(std140, set = 1, binding = 0) uniform ObjectUniforms {
     vec3  albedo;
     vec3  specular;
     float shininess;
+    float emissive_strength;
 } objectUniforms;
 
 layout(location = 0) in vec3 inPosition;
 layout(location = 1) in vec3 inNormal;
+layout(location = 2) in vec2 inUV;
 
 layout(location = 0) out vec3 outWorldPosition;
 layout(location = 1) out vec3 outWorldNormal;
 layout(location = 2) out vec3 outHeatColor;
+layout(location = 3) out vec2 outUV;
 
 void main() {
     vec4 worldPosition = objectUniforms.model * vec4(inPosition, 1.0);
     outWorldPosition = worldPosition.xyz;
-
     outWorldNormal = transpose(inverse(mat3(objectUniforms.model))) * inNormal;
+    outUV = inUV;
 
     float u = clamp(
         (worldPosition.x - scene_uniforms.heatmap_bounds.x) /

@@ -1,41 +1,3 @@
-// ============================================================================
-//  application.cpp  —  ЛАБОРАТОРНАЯ №2: «Камера и освещение»
-//
-//  КРАТКО: ЧТО ИЗМЕНИЛОСЬ ПО СРАВНЕНИЮ С ЛАБОРАТОРНОЙ №1
-//  ---------------------------------------------------------------------------
-//  1. ВЕРШИНА: к позиции добавилась НОРМАЛЬ (struct Vertex). Нормали граней
-//     генерируются процедурно (векторное произведение, makePyramidGeometry).
-//     Чтобы грани были "гранёными" (у каждой грани своя нормаль), вершины
-//     каждого треугольника теперь СВОИ (не общие между гранями).
-//  2. ДВА НАБОРА ДЕСКРИПТОРОВ (доп. задание 1):
-//        set = 0 — СЦЕНА:  binding 0 = uniform SceneUniforms,
-//                          binding 1 = storage-буфер точечных источников,
-//                          binding 2 = storage-буфер прожекторных источников;
-//        set = 1 — МОДЕЛЬ: binding 0 = uniform ObjectUniforms
-//                          (матрица модели + материал).
-//     GlobalUniforms из лабы №1 стал SceneUniforms (переименован и расширен).
-//  3. МАТЕРИАЛ: вместо цвета baseColor — альбедо Kd, цвет блика Ks, блеск alpha.
-//  4. КАМЕРА: матрица вида V = R^T * T(-c), окно "Vulkan Lab 2 - Camera"
-//     (6 степеней свободы: позиция X/Y/Z + yaw/pitch/roll). Блок "Projection"
-//     переехал из окна пирамид в окно камеры.
-//  5. СВЕТ: окно "Vulkan Lab 2 - Lighting": ambient, направленный источник,
-//     списки точечных и прожекторных источников (добавить/удалить/править).
-//  6. ВИЗУАЛИЗАЦИЯ: сферы-маркеры источников и проволочные конусы прожекторов
-//     (два новых пайплайна, меши сферы и конуса).
-//  7. createPipelines() переписана через вспомогательную функцию
-//     createGraphicsPipeline(), чтобы не копировать одни и те же структуры
-//     4 раза (параметры состояний — те же, что были в лабе №1).
-//  8. В render(): набор 0 привязывается ОДИН РАЗ за кадр, а не для каждой
-//     пирамиды; добавлена отрисовка маркеров и конусов.
-//
-//  Что НЕ менялось: анимация пирамид, makeModelMatrix, makeProjectionMatrix,
-//  loadShaderModule, createHostBuffer, рёбра пирамид (чёрные, без освещения),
-//  тепловая карта (теперь её можно ослабить/выключить слайдером).
-//
-//  СИСТЕМА КООРДИНАТ: +X вправо, +Y ВНИЗ, +Z вглубь экрана (см. math.hpp).
-//  Поэтому "над сценой" — это ОТРИЦАТЕЛЬНЫЙ Y, а свет "вниз" — это +Y.
-// ============================================================================
-
 #include "application.hpp"
 #include "math.hpp"
 
@@ -47,11 +9,22 @@
 #include <cstring>
 #include <fstream>
 #include <iostream>
+#include <string>
 #include <utility>
 #include <vector>
 #include <tuple>
 
 #include <imgui.h>
+
+#include "lodepng.hpp"
+
+#ifdef _WIN32
+#define LAB_POPEN _popen
+#define LAB_PCLOSE _pclose
+#else
+#define LAB_POPEN popen
+#define LAB_PCLOSE pclose
+#endif
 
 namespace application {
 
@@ -63,47 +36,91 @@ using lab_math::Mat4;
 using lab_math::Vec3;
 
 const uint32_t pyramid_count = 3;
-
+const uint32_t max_models = 16;
 const uint32_t max_point_lights = 64;
 const uint32_t max_spot_lights = 64;
+const VkDeviceSize staging_buffer_size = 64ull * 1024ull * 1024ull;
+
+const int texture_black = 0;
+const int texture_white = 1;
+const int texture_checker = 2;
+const int texture_rings = 3;
+const int texture_stripes = 4;
+const int texture_perlin = 5;
 
 enum class ProjectionType {
     Perspective = 0,
     Orthographic = 1,
 };
 
+struct Vec2 {
+    float x;
+    float y;
+};
+
 struct Vertex {
     float position[3];
     float normal[3];
+    float uv[2];
 };
 
 struct SceneUniforms {
-    float viewProjection[16];                  
-    alignas(16) float cameraPosition[3];       
-    alignas(16) float directionalDirection[3]; 
-    alignas(16) float directionalColor[3];     
-    alignas(16) float ambientLight[3];         
-    uint32_t pointLightCount;                  
-    uint32_t spotLightCount;                   
-    float heatmapStrength;                     
-    float markerRadius;                        
-    float coneLength;                          
-    alignas(16) float heatmapBounds[4];        
+    float viewProjection[16];
+    alignas(16) float cameraPosition[3];
+    alignas(16) float directionalDirection[3];
+    alignas(16) float directionalColor[3];
+    alignas(16) float ambientLight[3];
+    uint32_t pointLightCount;
+    uint32_t spotLightCount;
+    float heatmapStrength;
+    float markerRadius;
+    float coneLength;
+    alignas(16) float heatmapBounds[4];
 };
+
+static_assert(offsetof(SceneUniforms, cameraPosition) == 64, "std140 layout mismatch");
+static_assert(offsetof(SceneUniforms, directionalDirection) == 80, "std140 layout mismatch");
+static_assert(offsetof(SceneUniforms, directionalColor) == 96, "std140 layout mismatch");
+static_assert(offsetof(SceneUniforms, ambientLight) == 112, "std140 layout mismatch");
+static_assert(offsetof(SceneUniforms, pointLightCount) == 124, "std140 layout mismatch");
+static_assert(offsetof(SceneUniforms, spotLightCount) == 128, "std140 layout mismatch");
+static_assert(offsetof(SceneUniforms, heatmapStrength) == 132, "std140 layout mismatch");
+static_assert(offsetof(SceneUniforms, heatmapBounds) == 144, "std140 layout mismatch");
+static_assert(sizeof(SceneUniforms) == 160, "std140 layout mismatch");
 
 struct ObjectUniforms {
     float model[16];
     alignas(16) float albedo[3];
     alignas(16) float specular[3];
     float shininess;
+    float emissiveStrength;
 };
+
+static_assert(offsetof(ObjectUniforms, albedo) == 64, "std140 layout mismatch");
+static_assert(offsetof(ObjectUniforms, specular) == 80, "std140 layout mismatch");
+static_assert(offsetof(ObjectUniforms, shininess) == 92, "std140 layout mismatch");
+static_assert(offsetof(ObjectUniforms, emissiveStrength) == 96, "std140 layout mismatch");
+static_assert(sizeof(ObjectUniforms) == 112, "std140 layout mismatch");
+
+struct SamplingConstants {
+    int32_t mode;
+    float time;
+    float strength;
+    float speed;
+    float tint[3];
+    float tintAmount;
+};
+
+static_assert(offsetof(SamplingConstants, tint) == 16, "push constant layout mismatch");
+static_assert(sizeof(SamplingConstants) == 32, "push constant layout mismatch");
 
 struct GpuPointLight {
     float position[3];
     float intensity;
     float color[3];
-    float _padding;
+    float padding;
 };
+static_assert(sizeof(GpuPointLight) == 32, "std430 layout mismatch");
 
 struct GpuSpotLight {
     float position[3];
@@ -113,6 +130,7 @@ struct GpuSpotLight {
     float direction[3];
     float cosOuter;
 };
+static_assert(sizeof(GpuSpotLight) == 48, "std430 layout mismatch");
 
 struct GpuBuffer {
     VkBuffer buffer = nullptr;
@@ -130,6 +148,15 @@ struct Mesh {
     uint32_t edgeIndexCount = 0;
 };
 
+struct Texture {
+    std::string name;
+    VkImage image = nullptr;
+    VmaAllocation allocation = nullptr;
+    VkImageView view = nullptr;
+    uint32_t width = 0;
+    uint32_t height = 0;
+};
+
 struct Pyramid {
     const char* name = "";
     uint32_t baseSides = 0;
@@ -143,8 +170,20 @@ struct Pyramid {
     Vec3 scale{1.0f, 1.0f, 1.0f};
 
     float color[4] = {1.0f, 1.0f, 1.0f, 1.0f};
-    float specularColor[3] = {0.5f, 0.5f, 0.5f};
+    float specularColor[3] = {1.0f, 1.0f, 1.0f};
     float shininess = 32.0f;
+    float emissiveStrength = 1.0f;
+
+    int albedoTexture = texture_checker;
+    int specularTexture = texture_black;
+    int emissiveTexture = texture_black;
+    bool materialDirty = true;
+
+    int samplingMode = 0;
+    float samplingStrength = 1.0f;
+    float samplingSpeed = 1.0f;
+    float samplingTint[3] = {1.0f, 0.4f, 0.4f};
+    float samplingTintAmount = 0.6f;
 
     float phaseOffset = 0.0f;
     float animationMultiplier = 1.0f;
@@ -152,8 +191,7 @@ struct Pyramid {
 
     Mat4 modelMatrix{};
 
-    VkDescriptorSet descriptorSet = nullptr;
-    GpuBuffer uniformBuffer;
+    VkDescriptorSet materialDescriptorSet = nullptr;
 };
 
 struct PointLight {
@@ -174,12 +212,16 @@ struct SpotLight {
 
 VkDescriptorSetLayout sceneDescriptorSetLayout = nullptr;
 VkDescriptorSetLayout objectDescriptorSetLayout = nullptr;
+VkDescriptorSetLayout materialDescriptorSetLayout = nullptr;
 VkDescriptorPool descriptorPool = nullptr;
 VkDescriptorSet sceneDescriptorSet = nullptr;
+VkDescriptorSet objectDescriptorSet = nullptr;
 
 GpuBuffer sceneUniformBuffer;
 GpuBuffer pointLightBuffer;
 GpuBuffer spotLightBuffer;
+GpuBuffer objectUniformBuffer;
+VkDeviceSize objectUniformStride = 0;
 
 VkPipelineLayout pipelineLayout = nullptr;
 VkPipeline fillPipeline = nullptr;
@@ -194,6 +236,14 @@ VkShaderModule edgeFragmentShader = nullptr;
 VkShaderModule markerVertexShader = nullptr;
 VkShaderModule markerFragmentShader = nullptr;
 VkShaderModule coneVertexShader = nullptr;
+
+VkCommandPool transferCommandPool = nullptr;
+VkCommandBuffer transferCommandBuffer = nullptr;
+VkFence transferFence = nullptr;
+GpuBuffer stagingBuffer;
+
+VkSampler textureSampler = nullptr;
+std::vector<Texture> textures;
 
 Pyramid pyramids[pyramid_count];
 
@@ -214,6 +264,7 @@ float cameraYawDegrees = 0.0f;
 float cameraPitchDegrees = 0.0f;
 float cameraRollDegrees = 0.0f;
 float cameraMoveStep = 0.25f;
+float keyboardSpeed = 3.0f;
 
 float ambientColor[3] = {1.0f, 1.0f, 1.0f};
 float ambientIntensity = 0.08f;
@@ -238,9 +289,10 @@ const float heatmapLeft = -6.0f;
 const float heatmapRight = 6.0f;
 const float heatmapTop = -4.5f;
 const float heatmapBottom = 4.5f;
-float heatmapStrength = 1.0f;
+float heatmapStrength = 0.0f;
 
 double previousWallTime = 0.0;
+double currentWallTime = 0.0;
 double animationTime = 0.0;
 
 bool animationPlaying = true;
@@ -253,6 +305,20 @@ float trajectoryDepthFrequency = 0.5f;
 Vec3 animatedRotationSpeedDegrees{20.0f, 30.0f, 40.0f};
 
 bool resetAnimationRequested = false;
+
+char texturePathBuffer[512] = "";
+std::string textureStatus;
+
+const char* samplingModeNames[] = {
+    "None",
+    "Wave distortion",
+    "Swirl",
+    "Kaleidoscope",
+    "Anaglyph (red/cyan)",
+    "Ghosting (multi-sample)",
+    "Threshold",
+};
+const int samplingModeCount = 7;
 
 bool createHostBuffer(size_t size, VkBufferUsageFlags usage, GpuBuffer& result) {
     const VkBufferCreateInfo bufferInfo = {
@@ -279,6 +345,32 @@ bool createHostBuffer(size_t size, VkBufferUsageFlags usage, GpuBuffer& result) 
         std::cerr << "Failed to map vertex buffer memory\n";
         return false;
     }
+    result.size = size;
+
+    return true;
+}
+
+bool createDeviceBuffer(size_t size, VkBufferUsageFlags usage, GpuBuffer& result) {
+    const VkBufferCreateInfo bufferInfo = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = size,
+        .usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+    };
+
+    const VmaAllocationCreateInfo allocationInfo = {
+        .usage = VMA_MEMORY_USAGE_AUTO,
+        .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    };
+
+    if (vmaCreateBuffer(context.allocator, &bufferInfo, &allocationInfo,
+                        &result.buffer, &result.allocation,
+                        nullptr) != VK_SUCCESS) {
+        std::cerr << "Failed to create Vulkan device buffer\n";
+        return false;
+    }
+
+    result.mapped = nullptr;
     result.size = size;
 
     return true;
@@ -322,6 +414,472 @@ bool loadShaderModule(const char* path, VkShaderModule& shaderModule) {
     return true;
 }
 
+bool createTransferResources() {
+    const VkCommandPoolCreateInfo poolInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = context.graphics_queue_index,
+    };
+
+    if (vkCreateCommandPool(context.device, &poolInfo, nullptr, &transferCommandPool) != VK_SUCCESS) {
+        std::cerr << "Failed to create transfer command pool\n";
+        return false;
+    }
+
+    const VkCommandBufferAllocateInfo allocateInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = transferCommandPool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = 1,
+    };
+
+    if (vkAllocateCommandBuffers(context.device, &allocateInfo, &transferCommandBuffer) != VK_SUCCESS) {
+        std::cerr << "Failed to allocate transfer command buffer\n";
+        return false;
+    }
+
+    const VkFenceCreateInfo fenceInfo = {
+        .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
+    };
+
+    if (vkCreateFence(context.device, &fenceInfo, nullptr, &transferFence) != VK_SUCCESS) {
+        std::cerr << "Failed to create transfer fence\n";
+        return false;
+    }
+
+    if (!createHostBuffer(staging_buffer_size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, stagingBuffer)) {
+        return false;
+    }
+
+    return true;
+}
+
+bool beginTransfer() {
+    vkResetCommandBuffer(transferCommandBuffer, 0);
+
+    const VkCommandBufferBeginInfo beginInfo = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+
+    return vkBeginCommandBuffer(transferCommandBuffer, &beginInfo) == VK_SUCCESS;
+}
+
+bool endTransfer() {
+    if (vkEndCommandBuffer(transferCommandBuffer) != VK_SUCCESS) {
+        return false;
+    }
+
+    const VkSubmitInfo submitInfo = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &transferCommandBuffer,
+    };
+
+    if (vkQueueSubmit(context.graphics_queue, 1, &submitInfo, transferFence) != VK_SUCCESS) {
+        return false;
+    }
+
+    vkWaitForFences(context.device, 1, &transferFence, VK_TRUE, UINT64_MAX);
+    vkResetFences(context.device, 1, &transferFence);
+
+    return true;
+}
+
+bool uploadToBuffer(GpuBuffer& destination, const void* data, size_t size) {
+    if (size > stagingBuffer.size) {
+        std::cerr << "Data does not fit into the staging buffer\n";
+        return false;
+    }
+
+    std::memcpy(stagingBuffer.mapped, data, size);
+
+    if (!beginTransfer()) {
+        return false;
+    }
+
+    const VkBufferCopy region = {
+        .srcOffset = 0,
+        .dstOffset = 0,
+        .size = size,
+    };
+
+    vkCmdCopyBuffer(transferCommandBuffer, stagingBuffer.buffer, destination.buffer, 1, &region);
+
+    return endTransfer();
+}
+
+bool createTextureSampler() {
+    const VkSamplerCreateInfo samplerInfo = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .maxLod = 0.0f,
+    };
+
+    if (vkCreateSampler(context.device, &samplerInfo, nullptr, &textureSampler) != VK_SUCCESS) {
+        std::cerr << "Failed to create texture sampler\n";
+        return false;
+    }
+
+    return true;
+}
+
+bool createTexture(const std::string& name, const uint8_t* pixels, uint32_t width, uint32_t height) {
+    const size_t byteSize = static_cast<size_t>(width) * height * 4;
+
+    if (byteSize > stagingBuffer.size) {
+        textureStatus = "Image is too large for the staging buffer";
+        return false;
+    }
+
+    Texture texture;
+    texture.name = name;
+    texture.width = width;
+    texture.height = height;
+
+    const VkImageCreateInfo imageInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_SRGB,
+        .extent = {width, height, 1},
+        .mipLevels = 1,
+        .arrayLayers = 1,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+
+    const VmaAllocationCreateInfo allocationInfo = {
+        .usage = VMA_MEMORY_USAGE_AUTO,
+        .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    };
+
+    if (vmaCreateImage(context.allocator, &imageInfo, &allocationInfo,
+                       &texture.image, &texture.allocation, nullptr) != VK_SUCCESS) {
+        textureStatus = "Failed to create Vulkan image";
+        return false;
+    }
+
+    const VkImageViewCreateInfo viewInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = texture.image,
+        .viewType = VK_IMAGE_VIEW_TYPE_2D,
+        .format = VK_FORMAT_R8G8B8A8_SRGB,
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        },
+    };
+
+    if (vkCreateImageView(context.device, &viewInfo, nullptr, &texture.view) != VK_SUCCESS) {
+        vmaDestroyImage(context.allocator, texture.image, texture.allocation);
+        textureStatus = "Failed to create Vulkan image view";
+        return false;
+    }
+
+    std::memcpy(stagingBuffer.mapped, pixels, byteSize);
+
+    if (!beginTransfer()) {
+        textureStatus = "Failed to begin transfer commands";
+        return false;
+    }
+
+    VkImageMemoryBarrier toTransfer = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = 0,
+        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+        .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = texture.image,
+        .subresourceRange = viewInfo.subresourceRange,
+    };
+
+    vkCmdPipelineBarrier(transferCommandBuffer,
+                         VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         0,
+                         0, nullptr,
+                         0, nullptr,
+                         1, &toTransfer);
+
+    const VkBufferImageCopy region = {
+        .bufferOffset = 0,
+        .bufferRowLength = 0,
+        .bufferImageHeight = 0,
+        .imageSubresource = {
+            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+            .mipLevel = 0,
+            .baseArrayLayer = 0,
+            .layerCount = 1,
+        },
+        .imageOffset = {0, 0, 0},
+        .imageExtent = {width, height, 1},
+    };
+
+    vkCmdCopyBufferToImage(transferCommandBuffer,
+                           stagingBuffer.buffer,
+                           texture.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+                           1, &region);
+
+    VkImageMemoryBarrier toShaderRead = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT,
+        .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+        .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = texture.image,
+        .subresourceRange = viewInfo.subresourceRange,
+    };
+
+    vkCmdPipelineBarrier(transferCommandBuffer,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                         0,
+                         0, nullptr,
+                         0, nullptr,
+                         1, &toShaderRead);
+
+    if (!endTransfer()) {
+        textureStatus = "Failed to submit transfer commands";
+        return false;
+    }
+
+    textures.push_back(texture);
+    return true;
+}
+
+void destroyTexture(Texture& texture) {
+    if (texture.view != nullptr) {
+        vkDestroyImageView(context.device, texture.view, nullptr);
+        texture.view = nullptr;
+    }
+    if (texture.image != nullptr) {
+        vmaDestroyImage(context.allocator, texture.image, texture.allocation);
+        texture.image = nullptr;
+        texture.allocation = nullptr;
+    }
+}
+
+float fadeCurve(float t) {
+    return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
+}
+
+float gradientDot(int ix, int iy, float x, float y) {
+    uint32_t h = static_cast<uint32_t>(ix) * 374761393u + static_cast<uint32_t>(iy) * 668265263u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    h ^= h >> 16;
+    const float angle = static_cast<float>(h & 1023u) / 1024.0f * 2.0f * lab_math::PI;
+    return (x - static_cast<float>(ix)) * std::cos(angle) + (y - static_cast<float>(iy)) * std::sin(angle);
+}
+
+float perlinNoise(float x, float y) {
+    const int x0 = static_cast<int>(std::floor(x));
+    const int y0 = static_cast<int>(std::floor(y));
+    const float u = fadeCurve(x - static_cast<float>(x0));
+    const float v = fadeCurve(y - static_cast<float>(y0));
+
+    const float n00 = gradientDot(x0, y0, x, y);
+    const float n10 = gradientDot(x0 + 1, y0, x, y);
+    const float n01 = gradientDot(x0, y0 + 1, x, y);
+    const float n11 = gradientDot(x0 + 1, y0 + 1, x, y);
+
+    const float top = n00 + u * (n10 - n00);
+    const float bottom = n01 + u * (n11 - n01);
+
+    return top + v * (bottom - top);
+}
+
+float fractalNoise(float x, float y) {
+    float sum = 0.0f;
+    float amplitude = 1.0f;
+    float frequency = 1.0f;
+    float total = 0.0f;
+
+    for (int octave = 0; octave < 4; ++octave) {
+        sum += amplitude * perlinNoise(x * frequency, y * frequency);
+        total += amplitude;
+        amplitude *= 0.5f;
+        frequency *= 2.0f;
+    }
+
+    return sum / total;
+}
+
+uint8_t toByte(float value) {
+    return static_cast<uint8_t>(std::clamp(value, 0.0f, 1.0f) * 255.0f + 0.5f);
+}
+
+std::vector<uint8_t> makeCheckerPixels(uint32_t size) {
+    std::vector<uint8_t> pixels(static_cast<size_t>(size) * size * 4);
+
+    for (uint32_t y = 0; y < size; ++y) {
+        for (uint32_t x = 0; x < size; ++x) {
+            const bool even = (((x / 32) + (y / 32)) % 2) == 0;
+            uint8_t* p = &pixels[(static_cast<size_t>(y) * size + x) * 4];
+            p[0] = even ? 240 : 40;
+            p[1] = even ? 200 : 60;
+            p[2] = even ? 80 : 120;
+            p[3] = 255;
+        }
+    }
+
+    return pixels;
+}
+
+std::vector<uint8_t> makeRingsPixels(uint32_t size) {
+    std::vector<uint8_t> pixels(static_cast<size_t>(size) * size * 4);
+
+    for (uint32_t y = 0; y < size; ++y) {
+        for (uint32_t x = 0; x < size; ++x) {
+            const float fx = (static_cast<float>(x) + 0.5f) / static_cast<float>(size) - 0.5f;
+            const float fy = (static_cast<float>(y) + 0.5f) / static_cast<float>(size) - 0.5f;
+            const float r = std::sqrt(fx * fx + fy * fy) * 8.0f;
+            const bool grid = (x % 64 < 2) || (y % 64 < 2);
+
+            uint8_t* p = &pixels[(static_cast<size_t>(y) * size + x) * 4];
+            p[0] = toByte(grid ? 1.0f : 0.5f + 0.5f * std::cos(2.0f * lab_math::PI * r));
+            p[1] = toByte(grid ? 1.0f : 0.5f + 0.5f * std::cos(2.0f * lab_math::PI * (r + 0.33f)));
+            p[2] = toByte(grid ? 1.0f : 0.5f + 0.5f * std::cos(2.0f * lab_math::PI * (r + 0.67f)));
+            p[3] = 255;
+        }
+    }
+
+    return pixels;
+}
+
+std::vector<uint8_t> makeStripesPixels(uint32_t size) {
+    std::vector<uint8_t> pixels(static_cast<size_t>(size) * size * 4);
+
+    for (uint32_t y = 0; y < size; ++y) {
+        for (uint32_t x = 0; x < size; ++x) {
+            const bool bright = (((x + y) / 24) % 2) == 0;
+            uint8_t* p = &pixels[(static_cast<size_t>(y) * size + x) * 4];
+            p[0] = bright ? 255 : 10;
+            p[1] = bright ? 255 : 10;
+            p[2] = bright ? 255 : 10;
+            p[3] = 255;
+        }
+    }
+
+    return pixels;
+}
+
+std::vector<uint8_t> makePerlinEmissivePixels(uint32_t size) {
+    std::vector<uint8_t> pixels(static_cast<size_t>(size) * size * 4);
+
+    for (uint32_t y = 0; y < size; ++y) {
+        for (uint32_t x = 0; x < size; ++x) {
+            const float fx = static_cast<float>(x) / static_cast<float>(size) * 6.0f;
+            const float fy = static_cast<float>(y) / static_cast<float>(size) * 6.0f;
+            const float n = fractalNoise(fx, fy) * 0.5f + 0.5f;
+            const float glow = std::clamp((n - 0.52f) / 0.18f, 0.0f, 1.0f);
+
+            uint8_t* p = &pixels[(static_cast<size_t>(y) * size + x) * 4];
+            p[0] = toByte(glow);
+            p[1] = toByte(glow * 0.45f);
+            p[2] = toByte(glow * 0.1f);
+            p[3] = 255;
+        }
+    }
+
+    return pixels;
+}
+
+bool createDefaultTextures() {
+    const uint8_t black[4] = {0, 0, 0, 255};
+    const uint8_t white[4] = {255, 255, 255, 255};
+
+    if (!createTexture("Black 1x1 (service)", black, 1, 1)) {
+        return false;
+    }
+    if (!createTexture("White 1x1", white, 1, 1)) {
+        return false;
+    }
+
+    const std::vector<uint8_t> checker = makeCheckerPixels(256);
+    const std::vector<uint8_t> rings = makeRingsPixels(256);
+    const std::vector<uint8_t> stripes = makeStripesPixels(256);
+    const std::vector<uint8_t> perlin = makePerlinEmissivePixels(256);
+
+    return createTexture("Checker", checker.data(), 256, 256) &&
+           createTexture("Rings", rings.data(), 256, 256) &&
+           createTexture("Specular stripes", stripes.data(), 256, 256) &&
+           createTexture("Perlin emissive", perlin.data(), 256, 256);
+}
+
+bool loadTextureFromFile(const std::string& path) {
+    std::vector<unsigned char> pixels;
+    unsigned width = 0;
+    unsigned height = 0;
+
+    const unsigned error = lodepng::decode(pixels, width, height, path);
+    if (error != 0) {
+        textureStatus = std::string("Failed to load: ") + lodepng_error_text(error);
+        return false;
+    }
+
+    size_t nameStart = path.find_last_of("/\\");
+    nameStart = (nameStart == std::string::npos) ? 0 : nameStart + 1;
+
+    if (!createTexture(path.substr(nameStart), pixels.data(), width, height)) {
+        return false;
+    }
+
+    textureStatus = "Loaded: " + path;
+    return true;
+}
+
+std::string chooseTextureFile() {
+#ifdef _WIN32
+    const char* command =
+        "powershell -NoProfile -Command \"Add-Type -AssemblyName System.Windows.Forms; "
+        "$d = New-Object System.Windows.Forms.OpenFileDialog; "
+        "$d.Filter = 'PNG images (*.png)|*.png'; "
+        "if ($d.ShowDialog() -eq 'OK') { $d.FileName }\"";
+#else
+    const char* command =
+        "if command -v zenity >/dev/null 2>&1; then "
+        "zenity --file-selection --title='Select PNG texture' --file-filter='PNG images | *.png'; "
+        "elif command -v kdialog >/dev/null 2>&1; then "
+        "kdialog --getopenfilename . '*.png'; "
+        "fi 2>/dev/null";
+#endif
+
+    FILE* pipe = LAB_POPEN(command, "r");
+    if (pipe == nullptr) {
+        return {};
+    }
+
+    std::string result;
+    char buffer[512];
+    while (std::fgets(buffer, sizeof(buffer), pipe) != nullptr) {
+        result += buffer;
+    }
+
+    LAB_PCLOSE(pipe);
+
+    while (!result.empty() &&
+           (result.back() == '\n' || result.back() == '\r' || result.back() == ' ')) {
+        result.pop_back();
+    }
+
+    return result;
+}
+
 std::pair<std::vector<Vertex>, std::vector<uint32_t>> makePyramidGeometry(uint32_t baseSides) {
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
@@ -347,12 +905,13 @@ std::pair<std::vector<Vertex>, std::vector<uint32_t>> makePyramidGeometry(uint32
     corners.push_back({0.0f, -height, 0.0f});
 
     for (const Vec3& corner : corners) {
-        vertices.push_back({{corner.x, corner.y, corner.z}, {0.0f, 0.0f, 0.0f}});
+        vertices.push_back({{corner.x, corner.y, corner.z}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f}});
     }
 
     const Vec3 bodyCenter{0.0f, -height * 0.25f, 0.0f};
 
-    auto addTriangle = [&](const Vec3& a, const Vec3& b, const Vec3& c) {
+    auto addTriangle = [&](const Vec3& a, const Vec3& b, const Vec3& c,
+                           const Vec2& uvA, const Vec2& uvB, const Vec2& uvC) {
         Vec3 normal = lab_math::normalize(
             lab_math::cross(lab_math::sub(b, a), lab_math::sub(c, a)));
 
@@ -365,9 +924,14 @@ std::pair<std::vector<Vertex>, std::vector<uint32_t>> makePyramidGeometry(uint32
 
         const uint32_t first = static_cast<uint32_t>(vertices.size());
         const Vec3 points[3] = {a, b, c};
+        const Vec2 uvs[3] = {uvA, uvB, uvC};
 
-        for (const Vec3& p : points) {
-            vertices.push_back({{p.x, p.y, p.z}, {normal.x, normal.y, normal.z}});
+        for (int k = 0; k < 3; ++k) {
+            vertices.push_back({
+                {points[k].x, points[k].y, points[k].z},
+                {normal.x, normal.y, normal.z},
+                {uvs[k].x, uvs[k].y},
+            });
         }
 
         indices.push_back(first);
@@ -379,11 +943,17 @@ std::pair<std::vector<Vertex>, std::vector<uint32_t>> makePyramidGeometry(uint32
 
     for (uint32_t i = 0; i < baseSides; ++i) {
         const uint32_t next = (i + 1) % baseSides;
-        addTriangle(corners[i], apex, corners[next]);
+        addTriangle(corners[i], apex, corners[next],
+                    {0.0f, 1.0f}, {0.5f, 0.0f}, {1.0f, 1.0f});
     }
 
+    auto baseUV = [&](const Vec3& p) {
+        return Vec2{0.5f + p.x / (2.0f * radius), 0.5f + p.z / (2.0f * radius)};
+    };
+
     for (uint32_t i = 1; i + 1 < baseSides; ++i) {
-        addTriangle(corners[0], corners[i], corners[i + 1]);
+        addTriangle(corners[0], corners[i], corners[i + 1],
+                    baseUV(corners[0]), baseUV(corners[i]), baseUV(corners[i + 1]));
     }
 
     return {std::move(vertices), std::move(indices)};
@@ -405,7 +975,12 @@ std::pair<std::vector<Vertex>, std::vector<uint32_t>> makeSphereGeometry(uint32_
             const float y = std::cos(phi);
             const float z = std::sin(phi) * std::sin(theta);
 
-            vertices.push_back({{x, y, z}, {x, y, z}});
+            vertices.push_back({
+                {x, y, z},
+                {x, y, z},
+                {static_cast<float>(j) / static_cast<float>(slices),
+                 static_cast<float>(i) / static_cast<float>(stacks)},
+            });
         }
     }
 
@@ -431,12 +1006,12 @@ std::pair<std::vector<Vertex>, std::vector<uint32_t>> makeConeGeometry(uint32_t 
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
 
-    vertices.push_back({{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}});
+    vertices.push_back({{0.0f, 0.0f, 0.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f}});
 
     for (uint32_t i = 0; i < segments; ++i) {
         const float a = 2.0f * lab_math::PI * static_cast<float>(i) /
                         static_cast<float>(segments);
-        vertices.push_back({{std::cos(a), std::sin(a), 1.0f}, {0.0f, 0.0f, 0.0f}});
+        vertices.push_back({{std::cos(a), std::sin(a), 1.0f}, {0.0f, 0.0f, 0.0f}, {0.0f, 0.0f}});
     }
 
     for (uint32_t i = 0; i < segments; ++i) {
@@ -455,21 +1030,18 @@ std::pair<std::vector<Vertex>, std::vector<uint32_t>> makeConeGeometry(uint32_t 
 bool uploadMesh(const std::vector<Vertex>& vertices,
                 const std::vector<uint32_t>& indices,
                 Mesh& mesh) {
-    if (!createHostBuffer(sizeof(Vertex) * vertices.size(),
-                          VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
-                          mesh.vertexBuffer)) {
+    const size_t vertexBytes = sizeof(Vertex) * vertices.size();
+    const size_t indexBytes = sizeof(uint32_t) * indices.size();
+
+    if (!createDeviceBuffer(vertexBytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, mesh.vertexBuffer) ||
+        !uploadToBuffer(mesh.vertexBuffer, vertices.data(), vertexBytes)) {
         return false;
     }
 
-    std::memcpy(mesh.vertexBuffer.mapped, vertices.data(), sizeof(Vertex) * vertices.size());
-
-    if (!createHostBuffer(sizeof(uint32_t) * indices.size(),
-                          VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
-                          mesh.indexBuffer)) {
+    if (!createDeviceBuffer(indexBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT, mesh.indexBuffer) ||
+        !uploadToBuffer(mesh.indexBuffer, indices.data(), indexBytes)) {
         return false;
     }
-
-    std::memcpy(mesh.indexBuffer.mapped, indices.data(), sizeof(uint32_t) * indices.size());
 
     return true;
 }
@@ -562,9 +1134,9 @@ bool createDescriptorLayouts() {
 
     const VkDescriptorSetLayoutBinding objectBinding = {
         .binding = 0,
-        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+        .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
         .descriptorCount = 1,
-        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+        .stageFlags = bothStages,
     };
 
     const VkDescriptorSetLayoutCreateInfo objectLayoutInfo = {
@@ -579,25 +1151,72 @@ bool createDescriptorLayouts() {
         return false;
     }
 
+    const VkDescriptorSetLayoutBinding materialBindings[3] = {
+        {
+            .binding = 0,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        },
+        {
+            .binding = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        },
+        {
+            .binding = 2,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        },
+    };
+
+    const VkDescriptorSetLayoutCreateInfo materialLayoutInfo = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+        .bindingCount = 3,
+        .pBindings = materialBindings,
+    };
+
+    if (vkCreateDescriptorSetLayout(context.device, &materialLayoutInfo, nullptr,
+                                    &materialDescriptorSetLayout) != VK_SUCCESS) {
+        std::cerr << "Failed to create material descriptor set layout\n";
+        return false;
+    }
+
     return true;
 }
 
 bool createDescriptorPoolAndSets() {
-    const VkDescriptorPoolSize poolSizes[2] = {
+    VkPhysicalDeviceProperties properties{};
+    vkGetPhysicalDeviceProperties(context.physical_device, &properties);
+
+    const VkDeviceSize alignment = properties.limits.minUniformBufferOffsetAlignment;
+    objectUniformStride = (sizeof(ObjectUniforms) + alignment - 1) & ~(alignment - 1);
+
+    const VkDescriptorPoolSize poolSizes[4] = {
         {
             .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            .descriptorCount = pyramid_count + 1,
+            .descriptorCount = 1,
+        },
+        {
+            .type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
+            .descriptorCount = 1,
         },
         {
             .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .descriptorCount = 2,
         },
+        {
+            .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 3 * pyramid_count,
+        },
     };
 
     const VkDescriptorPoolCreateInfo poolInfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = pyramid_count + 1,
-        .poolSizeCount = 2,
+        .maxSets = 2 + pyramid_count,
+        .poolSizeCount = 4,
         .pPoolSizes = poolSizes,
     };
 
@@ -624,6 +1243,12 @@ bool createDescriptorPoolAndSets() {
         return false;
     }
 
+    if (!createHostBuffer(objectUniformStride * max_models,
+                          VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+                          objectUniformBuffer)) {
+        return false;
+    }
+
     const VkDescriptorSetAllocateInfo sceneAllocateInfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = descriptorPool,
@@ -637,23 +1262,30 @@ bool createDescriptorPoolAndSets() {
         return false;
     }
 
-    for (Pyramid& pyramid : pyramids) {
-        if (!createHostBuffer(sizeof(ObjectUniforms),
-                              VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-                              pyramid.uniformBuffer)) {
-            return false;
-        }
+    const VkDescriptorSetAllocateInfo objectAllocateInfo = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = descriptorPool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &objectDescriptorSetLayout,
+    };
 
-        const VkDescriptorSetAllocateInfo objectAllocateInfo = {
+    if (vkAllocateDescriptorSets(context.device, &objectAllocateInfo,
+                                 &objectDescriptorSet) != VK_SUCCESS) {
+        std::cerr << "Failed to allocate object descriptor set\n";
+        return false;
+    }
+
+    for (Pyramid& pyramid : pyramids) {
+        const VkDescriptorSetAllocateInfo materialAllocateInfo = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = descriptorPool,
             .descriptorSetCount = 1,
-            .pSetLayouts = &objectDescriptorSetLayout,
+            .pSetLayouts = &materialDescriptorSetLayout,
         };
 
-        if (vkAllocateDescriptorSets(context.device, &objectAllocateInfo,
-                                     &pyramid.descriptorSet) != VK_SUCCESS) {
-            std::cerr << "Failed to allocate object descriptor set\n";
+        if (vkAllocateDescriptorSets(context.device, &materialAllocateInfo,
+                                     &pyramid.materialDescriptorSet) != VK_SUCCESS) {
+            std::cerr << "Failed to allocate material descriptor set\n";
             return false;
         }
     }
@@ -676,7 +1308,13 @@ bool createDescriptorPoolAndSets() {
         .range = spotLightBuffer.size,
     };
 
-    const VkWriteDescriptorSet sceneWrites[3] = {
+    const VkDescriptorBufferInfo objectBufferInfo = {
+        .buffer = objectUniformBuffer.buffer,
+        .offset = 0,
+        .range = sizeof(ObjectUniforms),
+    };
+
+    const VkWriteDescriptorSet writes[4] = {
         {
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = sceneDescriptorSet,
@@ -701,30 +1339,51 @@ bool createDescriptorPoolAndSets() {
             .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .pBufferInfo = &spotBufferInfo,
         },
-    };
-
-    vkUpdateDescriptorSets(context.device, 3, sceneWrites, 0, nullptr);
-
-    for (Pyramid& pyramid : pyramids) {
-        const VkDescriptorBufferInfo objectBufferInfo = {
-            .buffer = pyramid.uniformBuffer.buffer,
-            .offset = 0,
-            .range = sizeof(ObjectUniforms),
-        };
-
-        const VkWriteDescriptorSet objectWrite = {
+        {
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = pyramid.descriptorSet,
+            .dstSet = objectDescriptorSet,
             .dstBinding = 0,
             .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
             .pBufferInfo = &objectBufferInfo,
-        };
+        },
+    };
 
-        vkUpdateDescriptorSets(context.device, 1, &objectWrite, 0, nullptr);
-    }
+    vkUpdateDescriptorSets(context.device, 4, writes, 0, nullptr);
 
     return true;
+}
+
+void updateMaterialDescriptors(Pyramid& pyramid) {
+    const int selection[3] = {
+        pyramid.albedoTexture,
+        pyramid.specularTexture,
+        pyramid.emissiveTexture,
+    };
+
+    VkDescriptorImageInfo imageInfos[3];
+    VkWriteDescriptorSet writes[3];
+
+    for (uint32_t i = 0; i < 3; ++i) {
+        imageInfos[i] = {
+            .sampler = textureSampler,
+            .imageView = textures[selection[i]].view,
+            .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+        };
+
+        writes[i] = {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = pyramid.materialDescriptorSet,
+            .dstBinding = i,
+            .dstArrayElement = 0,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &imageInfos[i],
+        };
+    }
+
+    vkUpdateDescriptorSets(context.device, 3, writes, 0, nullptr);
+    pyramid.materialDirty = false;
 }
 
 VkPipelineColorBlendStateCreateInfo makeBlendState(VkPipelineColorBlendAttachmentState& attachment) {
@@ -769,7 +1428,7 @@ bool createGraphicsPipeline(VkShaderModule vertexShader,
         .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
     };
 
-    const VkVertexInputAttributeDescription attributes[2] = {
+    const VkVertexInputAttributeDescription attributes[3] = {
         {
             .location = 0,
             .binding = 0,
@@ -782,13 +1441,19 @@ bool createGraphicsPipeline(VkShaderModule vertexShader,
             .format = VK_FORMAT_R32G32B32_SFLOAT,
             .offset = offsetof(Vertex, normal),
         },
+        {
+            .location = 2,
+            .binding = 0,
+            .format = VK_FORMAT_R32G32_SFLOAT,
+            .offset = offsetof(Vertex, uv),
+        },
     };
 
     const VkPipelineVertexInputStateCreateInfo vertexInput = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
         .vertexBindingDescriptionCount = 1,
         .pVertexBindingDescriptions = &binding,
-        .vertexAttributeDescriptionCount = 2,
+        .vertexAttributeDescriptionCount = 3,
         .pVertexAttributeDescriptions = attributes,
     };
 
@@ -864,15 +1529,24 @@ bool createGraphicsPipeline(VkShaderModule vertexShader,
 }
 
 bool createPipelines() {
-    const VkDescriptorSetLayout setLayouts[2] = {
+    const VkDescriptorSetLayout setLayouts[3] = {
         sceneDescriptorSetLayout,
         objectDescriptorSetLayout,
+        materialDescriptorSetLayout,
+    };
+
+    const VkPushConstantRange pushConstantRange = {
+        .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        .offset = 0,
+        .size = sizeof(SamplingConstants),
     };
 
     const VkPipelineLayoutCreateInfo pipelineLayoutInfo = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-        .setLayoutCount = static_cast<uint32_t>(2),
+        .setLayoutCount = 3,
         .pSetLayouts = setLayouts,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pushConstantRange,
     };
 
     if (vkCreatePipelineLayout(context.device, &pipelineLayoutInfo, nullptr,
@@ -1009,6 +1683,29 @@ void moveCamera(const Vec3& localAxis, float distance) {
     cameraPosition = lab_math::add(cameraPosition, lab_math::scale(worldAxis, distance));
 }
 
+void updateKeyboard(double delta) {
+    if (ImGui::GetIO().WantTextInput) {
+        return;
+    }
+
+    float forward = 0.0f;
+    float right = 0.0f;
+
+    if (ImGui::IsKeyDown(ImGuiKey_W)) { forward += 1.0f; }
+    if (ImGui::IsKeyDown(ImGuiKey_S)) { forward -= 1.0f; }
+    if (ImGui::IsKeyDown(ImGuiKey_D)) { right += 1.0f; }
+    if (ImGui::IsKeyDown(ImGuiKey_A)) { right -= 1.0f; }
+
+    const float distance = keyboardSpeed * static_cast<float>(delta);
+
+    if (forward != 0.0f) {
+        moveCamera({0.0f, 0.0f, 1.0f}, forward * distance);
+    }
+    if (right != 0.0f) {
+        moveCamera({1.0f, 0.0f, 0.0f}, right * distance);
+    }
+}
+
 void drawProjectionUI() {
     if (!ImGui::CollapsingHeader("Projection", ImGuiTreeNodeFlags_DefaultOpen)) {
         return;
@@ -1085,12 +1782,10 @@ void drawPyramidUI(Pyramid& pyramid) {
     ImGui::DragFloat3("Scale", &pyramid.scale.x,
                       0.01f, 0.1f, 4.0f, "%.2f");
 
-    // ---- НОВОЕ: параметры материала Блинна–Фонга ----
     ImGui::Separator();
     ImGui::Text("Material (Blinn-Phong)");
 
-    // Это тот же цвет, что был "Pyramid color" в лабе №1; теперь он — альбедо Kd.
-    ImGui::ColorEdit3("Albedo (Kd)", pyramid.color);
+    ImGui::ColorEdit3("Albedo tint (Kd)", pyramid.color);
     ImGui::ColorEdit3("Specular color (Ks)", pyramid.specularColor);
     ImGui::SliderFloat("Shininess (alpha)", &pyramid.shininess,
                        1.0f, 256.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
@@ -1111,8 +1806,6 @@ void drawPyramidsWindow() {
     drawAnimationUI();
 
     if (ImGui::CollapsingHeader("Heatmap tint (Lab 1)")) {
-        // 0 — тепловая карта выключена (видно только освещение и материал),
-        // 1 — полностью как в лабе №1.
         ImGui::SliderFloat("Heatmap strength", &heatmapStrength, 0.0f, 1.0f, "%.2f");
     }
 
@@ -1146,6 +1839,8 @@ void drawCameraWindow() {
     }
 
     if (ImGui::CollapsingHeader("Move relative to camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Text("Keyboard: W/A/S/D");
+        ImGui::SliderFloat("Keyboard speed", &keyboardSpeed, 0.5f, 20.0f, "%.1f units/s");
         ImGui::SliderFloat("Step", &cameraMoveStep, 0.01f, 2.0f, "%.2f");
 
         if (ImGui::Button("Forward")) { moveCamera({0.0f, 0.0f, 1.0f}, cameraMoveStep); }
@@ -1316,10 +2011,107 @@ void drawLightingWindow() {
     ImGui::End();
 }
 
+bool textureCombo(const char* label, int& index) {
+    bool changed = false;
+
+    if (ImGui::BeginCombo(label, textures[index].name.c_str())) {
+        for (int i = 0; i < static_cast<int>(textures.size()); ++i) {
+            ImGui::PushID(i);
+
+            const bool selected = (i == index);
+            if (ImGui::Selectable(textures[i].name.c_str(), selected)) {
+                index = i;
+                changed = true;
+            }
+            if (selected) {
+                ImGui::SetItemDefaultFocus();
+            }
+
+            ImGui::PopID();
+        }
+        ImGui::EndCombo();
+    }
+
+    return changed;
+}
+
+void drawPyramidTextureUI(Pyramid& pyramid) {
+    if (!ImGui::TreeNode(pyramid.name)) {
+        return;
+    }
+
+    if (textureCombo("Albedo texture", pyramid.albedoTexture)) {
+        pyramid.materialDirty = true;
+    }
+    if (textureCombo("Specular texture", pyramid.specularTexture)) {
+        pyramid.materialDirty = true;
+    }
+    if (textureCombo("Emissive texture", pyramid.emissiveTexture)) {
+        pyramid.materialDirty = true;
+    }
+
+    ImGui::SliderFloat("Emissive strength", &pyramid.emissiveStrength, 0.0f, 5.0f, "%.2f");
+
+    ImGui::Separator();
+    ImGui::Text("Non-trivial sampling (albedo)");
+
+    ImGui::Combo("Mode", &pyramid.samplingMode, samplingModeNames, samplingModeCount);
+
+    if (pyramid.samplingMode != 0) {
+        ImGui::SliderFloat("Effect strength", &pyramid.samplingStrength, 0.0f, 2.0f, "%.2f");
+        ImGui::SliderFloat("Effect speed", &pyramid.samplingSpeed, 0.0f, 5.0f, "%.2f");
+        ImGui::ColorEdit3("Modulation color", pyramid.samplingTint);
+        ImGui::SliderFloat("Modulation amount", &pyramid.samplingTintAmount, 0.0f, 1.0f, "%.2f");
+    }
+
+    ImGui::TreePop();
+}
+
+void drawTexturesWindow() {
+    ImGui::SetNextWindowPos(ImVec2(360.0f, 330.0f), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSize(ImVec2(360.0f, 380.0f), ImGuiCond_FirstUseEver);
+    ImGui::Begin("Vulkan Lab 3 - Textures");
+
+    if (ImGui::CollapsingHeader("Texture library", ImGuiTreeNodeFlags_DefaultOpen)) {
+        for (size_t i = 0; i < textures.size(); ++i) {
+            ImGui::Text("%d: %s (%ux%u)", static_cast<int>(i),
+                        textures[i].name.c_str(), textures[i].width, textures[i].height);
+        }
+
+        if (ImGui::Button("Load PNG from file...")) {
+            const std::string path = chooseTextureFile();
+            if (path.empty()) {
+                textureStatus = "No file selected (or no file dialog available)";
+            } else {
+                loadTextureFromFile(path);
+            }
+        }
+
+        ImGui::InputText("Path", texturePathBuffer, sizeof(texturePathBuffer));
+        ImGui::SameLine();
+        if (ImGui::Button("Load")) {
+            loadTextureFromFile(texturePathBuffer);
+        }
+
+        if (!textureStatus.empty()) {
+            ImGui::TextWrapped("%s", textureStatus.c_str());
+        }
+    }
+
+    if (ImGui::CollapsingHeader("Objects", ImGuiTreeNodeFlags_DefaultOpen)) {
+        for (Pyramid& pyramid : pyramids) {
+            drawPyramidTextureUI(pyramid);
+        }
+    }
+
+    ImGui::End();
+}
+
 void drawUI() {
     drawPyramidsWindow();
     drawLightingWindow();
     drawCameraWindow();
+    drawTexturesWindow();
 }
 
 void updateSceneUniform() {
@@ -1398,9 +2190,6 @@ void updateLightBuffers() {
         gpu.direction[0] = dir.x;
         gpu.direction[1] = dir.y;
         gpu.direction[2] = dir.z;
-
-        // В шейдер передаём КОСИНУСЫ углов — так не нужно вызывать cos() для
-        // каждого пикселя (в шейдере сравниваем напрямую с dot(...)).
         gpu.cosInner = std::cos(lab_math::radians(light.innerAngleDegrees));
         gpu.cosOuter = std::cos(lab_math::radians(light.outerAngleDegrees));
 
@@ -1408,7 +2197,7 @@ void updateLightBuffers() {
     }
 }
 
-void updateObjectUniform(Pyramid& pyramid) {
+void updateObjectUniform(Pyramid& pyramid, uint32_t index) {
     ObjectUniforms object{};
 
     pyramid.modelMatrix = makeModelMatrix(pyramid);
@@ -1423,11 +2212,13 @@ void updateObjectUniform(Pyramid& pyramid) {
     object.specular[2] = pyramid.specularColor[2];
 
     object.shininess = pyramid.shininess;
+    object.emissiveStrength = pyramid.emissiveStrength;
 
-    std::memcpy(pyramid.uniformBuffer.mapped, &object, sizeof(object));
+    char* destination = static_cast<char*>(objectUniformBuffer.mapped) + index * objectUniformStride;
+    std::memcpy(destination, &object, sizeof(object));
 }
 
-void drawPyramid(const graphics::internal::FrameData& fd, Pyramid& pyramid) {
+void drawPyramid(const graphics::internal::FrameData& fd, Pyramid& pyramid, uint32_t index) {
     const VkDeviceSize vertexBufferOffset = 0;
 
     vkCmdBindVertexBuffers(fd.command_buffer,
@@ -1440,12 +2231,36 @@ void drawPyramid(const graphics::internal::FrameData& fd, Pyramid& pyramid) {
                          0,
                          VK_INDEX_TYPE_UINT32);
 
+    const VkDescriptorSet sets[2] = {
+        objectDescriptorSet,
+        pyramid.materialDescriptorSet,
+    };
+
+    const uint32_t dynamicOffset = static_cast<uint32_t>(index * objectUniformStride);
+
     vkCmdBindDescriptorSets(fd.command_buffer,
                             VK_PIPELINE_BIND_POINT_GRAPHICS,
                             pipelineLayout,
-                            1, 1,
-                            &pyramid.descriptorSet,
-                            0, nullptr);
+                            1, 2,
+                            sets,
+                            1, &dynamicOffset);
+
+    SamplingConstants constants{};
+    constants.mode = pyramid.samplingMode;
+    constants.time = static_cast<float>(currentWallTime);
+    constants.strength = pyramid.samplingStrength;
+    constants.speed = pyramid.samplingSpeed;
+    constants.tint[0] = pyramid.samplingTint[0];
+    constants.tint[1] = pyramid.samplingTint[1];
+    constants.tint[2] = pyramid.samplingTint[2];
+    constants.tintAmount = pyramid.samplingTintAmount;
+
+    vkCmdPushConstants(fd.command_buffer,
+                       pipelineLayout,
+                       VK_SHADER_STAGE_FRAGMENT_BIT,
+                       0,
+                       sizeof(constants),
+                       &constants);
 
     vkCmdBindPipeline(fd.command_buffer,
                       VK_PIPELINE_BIND_POINT_GRAPHICS,
@@ -1529,7 +2344,6 @@ void addPointLight(float x, float y, float z,
     light.intensity = intensity;
     pointLights.push_back(light);
 }
-
 } // namespace
 
 bool initialize() {
@@ -1537,26 +2351,27 @@ bool initialize() {
     pyramids[0].name = "Tetrahedron (3 base sides)";
     pyramids[0].baseSides = 3;
     pyramids[0].position = {-3.0f, 0.0f, 6.0f};
-    pyramids[0].color[0] = 1.0f;
-    pyramids[0].color[1] = 1.0f;
-    pyramids[0].color[2] = 1.0f;
     pyramids[0].phaseOffset = 0.0f;
+    pyramids[0].albedoTexture = texture_checker;
+    pyramids[0].specularTexture = texture_stripes;
+    pyramids[0].emissiveTexture = texture_perlin;
 
     pyramids[1].name = "Square pyramid";
     pyramids[1].baseSides = 4;
     pyramids[1].position = {0.0f, 0.0f, 6.5f};
-    pyramids[1].color[0] = 1.0f;
-    pyramids[1].color[1] = 0.80f;
-    pyramids[1].color[2] = 0.70f;
     pyramids[1].phaseOffset = 2.0f * lab_math::PI / 3.0f;
+    pyramids[1].albedoTexture = texture_rings;
+    pyramids[1].specularTexture = texture_stripes;
+    pyramids[1].emissiveTexture = texture_black;
+    pyramids[1].samplingMode = 2;
 
     pyramids[2].name = "Pentagonal pyramid";
     pyramids[2].baseSides = 5;
     pyramids[2].position = {3.0f, 0.0f, 7.0f};
-    pyramids[2].color[0] = 0.70f;
-    pyramids[2].color[1] = 0.85f;
-    pyramids[2].color[2] = 1.0f;
     pyramids[2].phaseOffset = 4.0f * lab_math::PI / 3.0f;
+    pyramids[2].albedoTexture = texture_checker;
+    pyramids[2].specularTexture = texture_black;
+    pyramids[2].emissiveTexture = texture_black;
 
     addPointLight(-5.0f, 0.0f, 4.5f, 1.0f, 0.55f, 0.40f, 8.0f);
     addPointLight( 5.0f, 0.0f, 4.5f, 0.45f, 0.70f, 1.0f, 8.0f);
@@ -1574,6 +2389,19 @@ bool initialize() {
     lamp.innerAngleDegrees = 25.0f;
     lamp.outerAngleDegrees = 40.0f;
     spotLights.push_back(lamp);
+
+    if (!createTransferResources()) {
+        return false;
+    }
+
+    if (!createTextureSampler()) {
+        return false;
+    }
+
+    if (!createDefaultTextures()) {
+        std::cerr << "Failed to create default textures: " << textureStatus << '\n';
+        return false;
+    }
 
     for (Pyramid& pyramid : pyramids) {
         if (!createMesh(pyramid)) {
@@ -1611,7 +2439,6 @@ void shutdown() {
     vkQueueWaitIdle(context.graphics_queue);
 
     for (Pyramid& pyramid : pyramids) {
-        destroyBuffer(pyramid.uniformBuffer);
         destroyBuffer(pyramid.mesh.vertexBuffer);
         destroyBuffer(pyramid.mesh.indexBuffer);
     }
@@ -1624,6 +2451,18 @@ void shutdown() {
     destroyBuffer(sceneUniformBuffer);
     destroyBuffer(pointLightBuffer);
     destroyBuffer(spotLightBuffer);
+    destroyBuffer(objectUniformBuffer);
+
+    for (Texture& texture : textures) {
+        destroyTexture(texture);
+    }
+    textures.clear();
+
+    vkDestroySampler(context.device, textureSampler, nullptr);
+
+    destroyBuffer(stagingBuffer);
+    vkDestroyFence(context.device, transferFence, nullptr);
+    vkDestroyCommandPool(context.device, transferCommandPool, nullptr);
 
     vkDestroyPipeline(context.device, fillPipeline, nullptr);
     vkDestroyPipeline(context.device, edgePipeline, nullptr);
@@ -1643,11 +2482,15 @@ void shutdown() {
     vkDestroyDescriptorPool(context.device, descriptorPool, nullptr);
     vkDestroyDescriptorSetLayout(context.device, sceneDescriptorSetLayout, nullptr);
     vkDestroyDescriptorSetLayout(context.device, objectDescriptorSetLayout, nullptr);
+    vkDestroyDescriptorSetLayout(context.device, materialDescriptorSetLayout, nullptr);
 }
 
 void update(double time) {
     double delta = time - previousWallTime;
     previousWallTime = time;
+    currentWallTime = time;
+
+    updateKeyboard(delta);
 
     drawUI();
 
@@ -1660,10 +2503,17 @@ void update(double time) {
 }
 
 void render(const graphics::internal::FrameData& fd) {
+    for (Pyramid& pyramid : pyramids) {
+        if (pyramid.materialDirty) {
+            updateMaterialDescriptors(pyramid);
+        }
+    }
+
     updateSceneUniform();
     updateLightBuffers();
-    for (Pyramid& pyramid : pyramids) {
-        updateObjectUniform(pyramid);
+
+    for (uint32_t i = 0; i < pyramid_count; ++i) {
+        updateObjectUniform(pyramids[i], i);
     }
 
     vkResetCommandBuffer(fd.command_buffer, 0);
@@ -1723,8 +2573,8 @@ void render(const graphics::internal::FrameData& fd) {
                             &sceneDescriptorSet,
                             0, nullptr);
 
-    for (Pyramid& pyramid : pyramids) {
-        drawPyramid(fd, pyramid);
+    for (uint32_t i = 0; i < pyramid_count; ++i) {
+        drawPyramid(fd, pyramids[i], i);
     }
 
     drawLightVisualization(fd);
