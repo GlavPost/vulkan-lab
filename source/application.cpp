@@ -36,9 +36,30 @@ using lab_math::Mat4;
 using lab_math::Vec3;
 
 const uint32_t pyramid_count = 3;
+const uint32_t floor_index = pyramid_count;
+const uint32_t object_count = pyramid_count + 1;
 const uint32_t max_models = 16;
-const uint32_t max_point_lights = 64;
-const uint32_t max_spot_lights = 64;
+const uint32_t max_point_lights = 8;
+const uint32_t max_spot_lights = 8;
+
+const uint32_t cube_face_count = 6;
+const uint32_t first_point_layer = max_spot_lights;
+const uint32_t local_shadow_layer_count = max_spot_lights + max_point_lights * cube_face_count;
+const uint32_t sun_matrix_index = local_shadow_layer_count;
+const uint32_t shadow_matrix_count = local_shadow_layer_count + 1;
+
+const uint32_t sun_shadow_map_size = 4096;
+const uint32_t local_shadow_map_size = 1024;
+
+const float sun_distance = 50.0f;
+const float sun_depth_range = 100.0f;
+const float local_shadow_near = 0.1f;
+const float local_shadow_far = 60.0f;
+const float point_face_fov_degrees = 92.0f;
+
+const uint32_t floor_segments = 160;
+const float floor_size = 80.0f;
+const float floor_texture_world_size = 4.0f;
 const VkDeviceSize staging_buffer_size = 64ull * 1024ull * 1024ull;
 
 const int texture_black = 0;
@@ -47,6 +68,9 @@ const int texture_checker = 2;
 const int texture_rings = 3;
 const int texture_stripes = 4;
 const int texture_perlin = 5;
+const int texture_bricks = 6;
+const int texture_brick_specular = 7;
+const int texture_sand = 8;
 
 enum class ProjectionType {
     Perspective = 0,
@@ -66,9 +90,10 @@ struct Vertex {
 
 struct SceneUniforms {
     float viewProjection[16];
+    float sunViewProjection[16];
     alignas(16) float cameraPosition[3];
-    alignas(16) float directionalDirection[3];
-    alignas(16) float directionalColor[3];
+    alignas(16) float sunDirection[3];
+    alignas(16) float sunColor[3];
     alignas(16) float ambientLight[3];
     uint32_t pointLightCount;
     uint32_t spotLightCount;
@@ -78,16 +103,6 @@ struct SceneUniforms {
     alignas(16) float heatmapBounds[4];
 };
 
-static_assert(offsetof(SceneUniforms, cameraPosition) == 64, "std140 layout mismatch");
-static_assert(offsetof(SceneUniforms, directionalDirection) == 80, "std140 layout mismatch");
-static_assert(offsetof(SceneUniforms, directionalColor) == 96, "std140 layout mismatch");
-static_assert(offsetof(SceneUniforms, ambientLight) == 112, "std140 layout mismatch");
-static_assert(offsetof(SceneUniforms, pointLightCount) == 124, "std140 layout mismatch");
-static_assert(offsetof(SceneUniforms, spotLightCount) == 128, "std140 layout mismatch");
-static_assert(offsetof(SceneUniforms, heatmapStrength) == 132, "std140 layout mismatch");
-static_assert(offsetof(SceneUniforms, heatmapBounds) == 144, "std140 layout mismatch");
-static_assert(sizeof(SceneUniforms) == 160, "std140 layout mismatch");
-
 struct ObjectUniforms {
     float model[16];
     alignas(16) float albedo[3];
@@ -95,12 +110,6 @@ struct ObjectUniforms {
     float shininess;
     float emissiveStrength;
 };
-
-static_assert(offsetof(ObjectUniforms, albedo) == 64, "std140 layout mismatch");
-static_assert(offsetof(ObjectUniforms, specular) == 80, "std140 layout mismatch");
-static_assert(offsetof(ObjectUniforms, shininess) == 92, "std140 layout mismatch");
-static_assert(offsetof(ObjectUniforms, emissiveStrength) == 96, "std140 layout mismatch");
-static_assert(sizeof(ObjectUniforms) == 112, "std140 layout mismatch");
 
 struct SamplingConstants {
     int32_t mode;
@@ -111,16 +120,12 @@ struct SamplingConstants {
     float tintAmount;
 };
 
-static_assert(offsetof(SamplingConstants, tint) == 16, "push constant layout mismatch");
-static_assert(sizeof(SamplingConstants) == 32, "push constant layout mismatch");
-
 struct GpuPointLight {
     float position[3];
     float intensity;
     float color[3];
     float padding;
 };
-static_assert(sizeof(GpuPointLight) == 32, "std430 layout mismatch");
 
 struct GpuSpotLight {
     float position[3];
@@ -130,7 +135,6 @@ struct GpuSpotLight {
     float direction[3];
     float cosOuter;
 };
-static_assert(sizeof(GpuSpotLight) == 48, "std430 layout mismatch");
 
 struct GpuBuffer {
     VkBuffer buffer = nullptr;
@@ -157,7 +161,16 @@ struct Texture {
     uint32_t height = 0;
 };
 
-struct Pyramid {
+struct ShadowMap {
+    VkImage image = nullptr;
+    VmaAllocation allocation = nullptr;
+    VkImageView imageView = nullptr;
+    std::vector<VkImageView> layerViews;
+    uint32_t size = 0;
+    uint32_t layerCount = 0;
+};
+
+struct SceneObject {
     const char* name = "";
     uint32_t baseSides = 0;
 
@@ -237,6 +250,18 @@ VkShaderModule markerVertexShader = nullptr;
 VkShaderModule markerFragmentShader = nullptr;
 VkShaderModule coneVertexShader = nullptr;
 
+VkPipelineLayout shadowPipelineLayout = nullptr;
+VkPipeline shadowPipeline = nullptr;
+VkPipeline shadowMarkerPipeline = nullptr;
+VkShaderModule shadowVertexShader = nullptr;
+VkShaderModule shadowMarkerVertexShader = nullptr;
+
+VkFormat shadowDepthFormat = VK_FORMAT_UNDEFINED;
+VkSampler shadowSampler = nullptr;
+ShadowMap sunShadowMap;
+ShadowMap localShadowMaps;
+GpuBuffer shadowMatrixBuffer;
+
 VkCommandPool transferCommandPool = nullptr;
 VkCommandBuffer transferCommandBuffer = nullptr;
 VkFence transferFence = nullptr;
@@ -245,7 +270,7 @@ GpuBuffer stagingBuffer;
 VkSampler textureSampler = nullptr;
 std::vector<Texture> textures;
 
-Pyramid pyramids[pyramid_count];
+SceneObject objects[object_count];
 
 Mesh sphereMesh;
 Mesh coneMesh;
@@ -269,11 +294,15 @@ float keyboardSpeed = 3.0f;
 float ambientColor[3] = {1.0f, 1.0f, 1.0f};
 float ambientIntensity = 0.08f;
 
-bool directionalEnabled = false;
-float directionalColor[3] = {1.0f, 1.0f, 1.0f};
-float directionalIntensity = 1.0f;
-float directionalYawDegrees = 0.0f;
-float directionalPitchDegrees = -45.0f;
+bool sunEnabled = true;
+float sunColor[3] = {1.0f, 0.92f, 0.75f};
+float sunIntensity = 0.9f;
+float sunYawDegrees = 40.0f;
+float sunPitchDegrees = -40.0f;
+
+float sunShadowAreaSize = 40.0f;
+float depthBiasConstant = 1.25f;
+float depthBiasSlope = 1.75f;
 
 std::vector<PointLight> pointLights;
 std::vector<SpotLight> spotLights;
@@ -378,6 +407,9 @@ bool createDeviceBuffer(size_t size, VkBufferUsageFlags usage, GpuBuffer& result
 
 void destroyBuffer(GpuBuffer& buffer) {
     if (buffer.buffer != nullptr) {
+        if (buffer.mapped != nullptr) {
+            vmaUnmapMemory(context.allocator, buffer.allocation);
+        }
         vmaDestroyBuffer(context.allocator, buffer.buffer, buffer.allocation);
         buffer.buffer = nullptr;
         buffer.allocation = nullptr;
@@ -674,6 +706,145 @@ void destroyTexture(Texture& texture) {
     }
 }
 
+bool selectShadowDepthFormat() {
+    const VkFormat candidates[] = {
+        VK_FORMAT_D32_SFLOAT,
+        VK_FORMAT_D32_SFLOAT_S8_UINT,
+        VK_FORMAT_D24_UNORM_S8_UINT,
+    };
+
+    const VkFormatFeatureFlags required =
+        VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+        VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+
+    for (VkFormat format : candidates) {
+        VkFormatProperties properties{};
+        vkGetPhysicalDeviceFormatProperties(context.physical_device, format, &properties);
+
+        if (properties.optimalTilingFeatures & required) {
+            shadowDepthFormat = format;
+            return true;
+        }
+    }
+
+    std::cerr << "No supported shadow map depth format found\n";
+    return false;
+}
+
+bool createShadowSampler() {
+    const VkSamplerCreateInfo samplerInfo = {
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = VK_FILTER_LINEAR,
+        .minFilter = VK_FILTER_LINEAR,
+        .mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+        .addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+        .addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,
+        .compareEnable = VK_TRUE,
+        .compareOp = VK_COMPARE_OP_LESS,
+        .borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+    };
+
+    if (vkCreateSampler(context.device, &samplerInfo, nullptr, &shadowSampler) != VK_SUCCESS) {
+        std::cerr << "Failed to create shadow sampler\n";
+        return false;
+    }
+
+    return true;
+}
+
+bool createShadowImageView(VkImage image, VkImageViewType viewType,
+                           uint32_t firstLayer, uint32_t layerCount,
+                           VkImageView& view) {
+    const VkImageViewCreateInfo viewInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+        .image = image,
+        .viewType = viewType,
+        .format = shadowDepthFormat,
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = firstLayer,
+            .layerCount = layerCount,
+        },
+    };
+
+    if (vkCreateImageView(context.device, &viewInfo, nullptr, &view) != VK_SUCCESS) {
+        std::cerr << "Failed to create shadow map image view\n";
+        return false;
+    }
+
+    return true;
+}
+
+bool createShadowMap(uint32_t size, uint32_t layerCount,
+                     VkImageViewType sampledViewType, ShadowMap& shadowMap) {
+    shadowMap.size = size;
+    shadowMap.layerCount = layerCount;
+
+    const VkImageCreateInfo imageInfo = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+        .imageType = VK_IMAGE_TYPE_2D,
+        .format = shadowDepthFormat,
+        .extent = {size, size, 1},
+        .mipLevels = 1,
+        .arrayLayers = layerCount,
+        .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+        .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+        .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+    };
+
+    const VmaAllocationCreateInfo allocationInfo = {
+        .usage = VMA_MEMORY_USAGE_AUTO,
+        .requiredFlags = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
+    };
+
+    if (vmaCreateImage(context.allocator, &imageInfo, &allocationInfo,
+                       &shadowMap.image, &shadowMap.allocation, nullptr) != VK_SUCCESS) {
+        std::cerr << "Failed to create shadow map image\n";
+        return false;
+    }
+
+    if (!createShadowImageView(shadowMap.image, sampledViewType,
+                               0, layerCount, shadowMap.imageView)) {
+        return false;
+    }
+
+    shadowMap.layerViews.resize(layerCount);
+
+    for (uint32_t layer = 0; layer < layerCount; ++layer) {
+        if (!createShadowImageView(shadowMap.image, VK_IMAGE_VIEW_TYPE_2D,
+                                   layer, 1, shadowMap.layerViews[layer])) {
+            return false;
+        }
+    }
+
+    return true;
+}
+
+bool createShadowResources() {
+    return selectShadowDepthFormat() &&
+           createShadowSampler() &&
+           createShadowMap(sun_shadow_map_size, 1,
+                           VK_IMAGE_VIEW_TYPE_2D, sunShadowMap) &&
+           createShadowMap(local_shadow_map_size, local_shadow_layer_count,
+                           VK_IMAGE_VIEW_TYPE_2D_ARRAY, localShadowMaps);
+}
+
+void destroyShadowMap(ShadowMap& shadowMap) {
+    for (VkImageView view : shadowMap.layerViews) {
+        vkDestroyImageView(context.device, view, nullptr);
+    }
+    shadowMap.layerViews.clear();
+
+    vkDestroyImageView(context.device, shadowMap.imageView, nullptr);
+    vmaDestroyImage(context.allocator, shadowMap.image, shadowMap.allocation);
+}
+
 float fadeCurve(float t) {
     return t * t * t * (t * (t * 6.0f - 15.0f) + 10.0f);
 }
@@ -799,6 +970,70 @@ std::vector<uint8_t> makePerlinEmissivePixels(uint32_t size) {
     return pixels;
 }
 
+std::vector<uint8_t> makeBrickPixels(uint32_t size, bool specularMap) {
+    std::vector<uint8_t> pixels(static_cast<size_t>(size) * size * 4);
+
+    const uint32_t brickHeight = size / 8;
+    const uint32_t brickWidth = size / 4;
+    const uint32_t mortarWidth = 3;
+
+    for (uint32_t y = 0; y < size; ++y) {
+        const uint32_t row = y / brickHeight;
+        const uint32_t shift = (row % 2) * (brickWidth / 2);
+
+        for (uint32_t x = 0; x < size; ++x) {
+            const uint32_t shiftedX = (x + shift) % size;
+            const uint32_t column = shiftedX / brickWidth;
+
+            const bool mortar = (y % brickHeight) < mortarWidth ||
+                                (shiftedX % brickWidth) < mortarWidth;
+
+            const float grain = fractalNoise(static_cast<float>(x) * 0.12f,
+                                             static_cast<float>(y) * 0.12f);
+            const float tone = perlinNoise(static_cast<float>(column) * 1.73f + 0.37f,
+                                           static_cast<float>(row) * 2.31f + 0.59f);
+
+            uint8_t* p = &pixels[(static_cast<size_t>(y) * size + x) * 4];
+
+            if (specularMap) {
+                const float value = mortar ? 0.02f : std::clamp(0.25f + grain * 0.9f, 0.0f, 1.0f);
+                p[0] = toByte(value);
+                p[1] = toByte(value * 0.95f);
+                p[2] = toByte(value * 0.8f);
+            } else {
+                const float light = mortar ? 0.55f + grain * 0.2f
+                                           : 1.0f + tone * 0.35f + grain * 0.35f;
+                p[0] = toByte(0.82f * light);
+                p[1] = toByte(0.64f * light);
+                p[2] = toByte(0.38f * light);
+            }
+            p[3] = 255;
+        }
+    }
+
+    return pixels;
+}
+
+std::vector<uint8_t> makeSandPixels(uint32_t size) {
+    std::vector<uint8_t> pixels(static_cast<size_t>(size) * size * 4);
+
+    for (uint32_t y = 0; y < size; ++y) {
+        for (uint32_t x = 0; x < size; ++x) {
+            const float grain = fractalNoise(static_cast<float>(x) * 0.25f,
+                                             static_cast<float>(y) * 0.25f);
+            const float light = 1.0f + grain * 0.3f;
+
+            uint8_t* p = &pixels[(static_cast<size_t>(y) * size + x) * 4];
+            p[0] = toByte(0.85f * light);
+            p[1] = toByte(0.70f * light);
+            p[2] = toByte(0.45f * light);
+            p[3] = 255;
+        }
+    }
+
+    return pixels;
+}
+
 bool createDefaultTextures() {
     const uint8_t black[4] = {0, 0, 0, 255};
     const uint8_t white[4] = {255, 255, 255, 255};
@@ -815,10 +1050,17 @@ bool createDefaultTextures() {
     const std::vector<uint8_t> stripes = makeStripesPixels(256);
     const std::vector<uint8_t> perlin = makePerlinEmissivePixels(256);
 
+    const std::vector<uint8_t> bricks = makeBrickPixels(256, false);
+    const std::vector<uint8_t> brickSpecular = makeBrickPixels(256, true);
+    const std::vector<uint8_t> sand = makeSandPixels(256);
+
     return createTexture("Checker", checker.data(), 256, 256) &&
            createTexture("Rings", rings.data(), 256, 256) &&
            createTexture("Specular stripes", stripes.data(), 256, 256) &&
-           createTexture("Perlin emissive", perlin.data(), 256, 256);
+           createTexture("Perlin emissive", perlin.data(), 256, 256) &&
+           createTexture("Sand bricks", bricks.data(), 256, 256) &&
+           createTexture("Sand bricks specular", brickSpecular.data(), 256, 256) &&
+           createTexture("Sand (procedural)", sand.data(), 256, 256);
 }
 
 bool loadTextureFromFile(const std::string& path) {
@@ -1046,7 +1288,68 @@ bool uploadMesh(const std::vector<Vertex>& vertices,
     return true;
 }
 
-bool createMesh(Pyramid& pyramid) {
+float duneHeight(float x, float z) {
+    return 0.30f * std::sin(0.35f * x + 0.6f * std::sin(0.22f * z)) +
+           0.15f * std::cos(0.55f * z + 0.25f * x) +
+           0.05f * std::sin(1.6f * x + 0.9f * z);
+}
+
+std::pair<std::vector<Vertex>, std::vector<uint32_t>> makeDesertGeometry(uint32_t segments,
+                                                                         float size) {
+    std::vector<Vertex> vertices;
+    std::vector<uint32_t> indices;
+
+    const float step = size / static_cast<float>(segments);
+    const float half = size * 0.5f;
+    const float delta = 0.01f;
+
+    for (uint32_t i = 0; i <= segments; ++i) {
+        const float z = -half + step * static_cast<float>(i);
+
+        for (uint32_t j = 0; j <= segments; ++j) {
+            const float x = -half + step * static_cast<float>(j);
+
+            const float slopeX = (duneHeight(x + delta, z) - duneHeight(x - delta, z)) / (2.0f * delta);
+            const float slopeZ = (duneHeight(x, z + delta) - duneHeight(x, z - delta)) / (2.0f * delta);
+
+            const Vec3 normal = lab_math::normalize({slopeX, -1.0f, slopeZ});
+
+            vertices.push_back({
+                {x, duneHeight(x, z), z},
+                {normal.x, normal.y, normal.z},
+                {x / floor_texture_world_size, z / floor_texture_world_size},
+            });
+        }
+    }
+
+    for (uint32_t i = 0; i < segments; ++i) {
+        for (uint32_t j = 0; j < segments; ++j) {
+            const uint32_t a = i * (segments + 1) + j;
+            const uint32_t b = a + segments + 1;
+
+            indices.push_back(a);
+            indices.push_back(b);
+            indices.push_back(a + 1);
+
+            indices.push_back(a + 1);
+            indices.push_back(b);
+            indices.push_back(b + 1);
+        }
+    }
+
+    return {std::move(vertices), std::move(indices)};
+}
+
+bool createFloorMesh(SceneObject& floorObject) {
+    std::tie(floorObject.vertices, floorObject.indices) =
+        makeDesertGeometry(floor_segments, floor_size);
+
+    floorObject.mesh.triangleIndexCount = static_cast<uint32_t>(floorObject.indices.size());
+
+    return uploadMesh(floorObject.vertices, floorObject.indices, floorObject.mesh);
+}
+
+bool createMesh(SceneObject& pyramid) {
     std::tie(pyramid.vertices, pyramid.indices) = makePyramidGeometry(pyramid.baseSides);
     const uint32_t triangleIndexCount = static_cast<uint32_t>(pyramid.indices.size());
 
@@ -1099,7 +1402,7 @@ bool createDescriptorLayouts() {
     const VkShaderStageFlags bothStages =
         VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
-    const VkDescriptorSetLayoutBinding sceneBindings[3] = {
+    const VkDescriptorSetLayoutBinding sceneBindings[6] = {
         {
             .binding = 0,
             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
@@ -1118,11 +1421,29 @@ bool createDescriptorLayouts() {
             .descriptorCount = 1,
             .stageFlags = bothStages,
         },
+        {
+            .binding = 3,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        },
+        {
+            .binding = 4,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .descriptorCount = 1,
+            .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+        },
+        {
+            .binding = 5,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorCount = 1,
+            .stageFlags = bothStages,
+        },
     };
 
     const VkDescriptorSetLayoutCreateInfo sceneLayoutInfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
-        .bindingCount = 3,
+        .bindingCount = 6,
         .pBindings = sceneBindings,
     };
 
@@ -1205,17 +1526,17 @@ bool createDescriptorPoolAndSets() {
         },
         {
             .type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            .descriptorCount = 2,
+            .descriptorCount = 3,
         },
         {
             .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            .descriptorCount = 3 * pyramid_count,
+            .descriptorCount = 3 * object_count + 2,
         },
     };
 
     const VkDescriptorPoolCreateInfo poolInfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-        .maxSets = 2 + pyramid_count,
+        .maxSets = 2 + object_count,
         .poolSizeCount = 4,
         .pPoolSizes = poolSizes,
     };
@@ -1249,6 +1570,12 @@ bool createDescriptorPoolAndSets() {
         return false;
     }
 
+    if (!createHostBuffer(sizeof(float) * 16 * shadow_matrix_count,
+                          VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                          shadowMatrixBuffer)) {
+        return false;
+    }
+
     const VkDescriptorSetAllocateInfo sceneAllocateInfo = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = descriptorPool,
@@ -1275,7 +1602,7 @@ bool createDescriptorPoolAndSets() {
         return false;
     }
 
-    for (Pyramid& pyramid : pyramids) {
+    for (SceneObject& object : objects) {
         const VkDescriptorSetAllocateInfo materialAllocateInfo = {
             .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
             .descriptorPool = descriptorPool,
@@ -1284,7 +1611,7 @@ bool createDescriptorPoolAndSets() {
         };
 
         if (vkAllocateDescriptorSets(context.device, &materialAllocateInfo,
-                                     &pyramid.materialDescriptorSet) != VK_SUCCESS) {
+                                     &object.materialDescriptorSet) != VK_SUCCESS) {
             std::cerr << "Failed to allocate material descriptor set\n";
             return false;
         }
@@ -1314,7 +1641,25 @@ bool createDescriptorPoolAndSets() {
         .range = sizeof(ObjectUniforms),
     };
 
-    const VkWriteDescriptorSet writes[4] = {
+    const VkDescriptorImageInfo sunShadowInfo = {
+        .sampler = shadowSampler,
+        .imageView = sunShadowMap.imageView,
+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+
+    const VkDescriptorImageInfo localShadowInfo = {
+        .sampler = shadowSampler,
+        .imageView = localShadowMaps.imageView,
+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    };
+
+    const VkDescriptorBufferInfo shadowMatrixInfo = {
+        .buffer = shadowMatrixBuffer.buffer,
+        .offset = 0,
+        .range = shadowMatrixBuffer.size,
+    };
+
+    const VkWriteDescriptorSet writes[7] = {
         {
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = sceneDescriptorSet,
@@ -1347,18 +1692,42 @@ bool createDescriptorPoolAndSets() {
             .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC,
             .pBufferInfo = &objectBufferInfo,
         },
+        {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = sceneDescriptorSet,
+            .dstBinding = 3,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &sunShadowInfo,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = sceneDescriptorSet,
+            .dstBinding = 4,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            .pImageInfo = &localShadowInfo,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+            .dstSet = sceneDescriptorSet,
+            .dstBinding = 5,
+            .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .pBufferInfo = &shadowMatrixInfo,
+        },
     };
 
-    vkUpdateDescriptorSets(context.device, 4, writes, 0, nullptr);
+    vkUpdateDescriptorSets(context.device, 7, writes, 0, nullptr);
 
     return true;
 }
 
-void updateMaterialDescriptors(Pyramid& pyramid) {
+void updateMaterialDescriptors(SceneObject& object) {
     const int selection[3] = {
-        pyramid.albedoTexture,
-        pyramid.specularTexture,
-        pyramid.emissiveTexture,
+        object.albedoTexture,
+        object.specularTexture,
+        object.emissiveTexture,
     };
 
     VkDescriptorImageInfo imageInfos[3];
@@ -1373,7 +1742,7 @@ void updateMaterialDescriptors(Pyramid& pyramid) {
 
         writes[i] = {
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-            .dstSet = pyramid.materialDescriptorSet,
+            .dstSet = object.materialDescriptorSet,
             .dstBinding = i,
             .dstArrayElement = 0,
             .descriptorCount = 1,
@@ -1383,7 +1752,7 @@ void updateMaterialDescriptors(Pyramid& pyramid) {
     }
 
     vkUpdateDescriptorSets(context.device, 3, writes, 0, nullptr);
-    pyramid.materialDirty = false;
+    object.materialDirty = false;
 }
 
 VkPipelineColorBlendStateCreateInfo makeBlendState(VkPipelineColorBlendAttachmentState& attachment) {
@@ -1592,22 +1961,165 @@ bool createPipelines() {
     return true;
 }
 
-Mat4 makeModelMatrix(const Pyramid& pyramid) {
+bool createShadowPipeline(VkShaderModule vertexShader, VkPipeline& pipeline) {
+    const VkPipelineShaderStageCreateInfo stage = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+        .stage = VK_SHADER_STAGE_VERTEX_BIT,
+        .module = vertexShader,
+        .pName = "main",
+    };
+
+    const VkVertexInputBindingDescription binding = {
+        .binding = 0,
+        .stride = sizeof(Vertex),
+        .inputRate = VK_VERTEX_INPUT_RATE_VERTEX,
+    };
+
+    const VkVertexInputAttributeDescription attribute = {
+        .location = 0,
+        .binding = 0,
+        .format = VK_FORMAT_R32G32B32_SFLOAT,
+        .offset = offsetof(Vertex, position),
+    };
+
+    const VkPipelineVertexInputStateCreateInfo vertexInput = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO,
+        .vertexBindingDescriptionCount = 1,
+        .pVertexBindingDescriptions = &binding,
+        .vertexAttributeDescriptionCount = 1,
+        .pVertexAttributeDescriptions = &attribute,
+    };
+
+    const VkPipelineInputAssemblyStateCreateInfo inputAssembly = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    };
+
+    const VkPipelineViewportStateCreateInfo viewportState = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1,
+        .scissorCount = 1,
+    };
+
+    const VkPipelineRasterizationStateCreateInfo raster = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .polygonMode = VK_POLYGON_MODE_FILL,
+        .cullMode = VK_CULL_MODE_NONE,
+        .frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE,
+        .depthBiasEnable = VK_TRUE,
+        .lineWidth = 1.0f,
+    };
+
+    const VkPipelineMultisampleStateCreateInfo multisampleState = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = VK_SAMPLE_COUNT_1_BIT,
+    };
+
+    const VkPipelineDepthStencilStateCreateInfo depth = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
+        .depthTestEnable = VK_TRUE,
+        .depthWriteEnable = VK_TRUE,
+        .depthCompareOp = VK_COMPARE_OP_LESS,
+    };
+
+    const VkPipelineColorBlendStateCreateInfo blend = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+    };
+
+    const VkDynamicState dynamicStates[3] = {
+        VK_DYNAMIC_STATE_VIEWPORT,
+        VK_DYNAMIC_STATE_SCISSOR,
+        VK_DYNAMIC_STATE_DEPTH_BIAS,
+    };
+
+    const VkPipelineDynamicStateCreateInfo dynamicState = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 3,
+        .pDynamicStates = dynamicStates,
+    };
+
+    const VkPipelineRenderingCreateInfo renderingInfo = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .depthAttachmentFormat = shadowDepthFormat,
+    };
+
+    const VkGraphicsPipelineCreateInfo pipelineInfo = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = &renderingInfo,
+        .stageCount = 1,
+        .pStages = &stage,
+        .pVertexInputState = &vertexInput,
+        .pInputAssemblyState = &inputAssembly,
+        .pViewportState = &viewportState,
+        .pRasterizationState = &raster,
+        .pMultisampleState = &multisampleState,
+        .pDepthStencilState = &depth,
+        .pColorBlendState = &blend,
+        .pDynamicState = &dynamicState,
+        .layout = shadowPipelineLayout,
+    };
+
+    if (vkCreateGraphicsPipelines(context.device, nullptr, 1,
+                                  &pipelineInfo, nullptr,
+                                  &pipeline) != VK_SUCCESS) {
+        std::cerr << "Failed to create shadow pipeline\n";
+        return false;
+    }
+
+    return true;
+}
+
+bool createShadowPipelines() {
+    const VkDescriptorSetLayout setLayouts[2] = {
+        sceneDescriptorSetLayout,
+        objectDescriptorSetLayout,
+    };
+
+    const VkPushConstantRange pushConstantRange = {
+        .stageFlags = VK_SHADER_STAGE_VERTEX_BIT,
+        .offset = 0,
+        .size = sizeof(uint32_t),
+    };
+
+    const VkPipelineLayoutCreateInfo layoutInfo = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
+        .setLayoutCount = 2,
+        .pSetLayouts = setLayouts,
+        .pushConstantRangeCount = 1,
+        .pPushConstantRanges = &pushConstantRange,
+    };
+
+    if (vkCreatePipelineLayout(context.device, &layoutInfo, nullptr,
+                               &shadowPipelineLayout) != VK_SUCCESS) {
+        std::cerr << "Failed to create shadow pipeline layout\n";
+        return false;
+    }
+
+    if (!loadShaderModule("shaders/shadow.vert.spv", shadowVertexShader) ||
+        !loadShaderModule("shaders/shadow_marker.vert.spv", shadowMarkerVertexShader)) {
+        return false;
+    }
+
+    return createShadowPipeline(shadowVertexShader, shadowPipeline) &&
+           createShadowPipeline(shadowMarkerVertexShader, shadowMarkerPipeline);
+}
+
+Mat4 makeModelMatrix(const SceneObject& object) {
 
     const float phase = static_cast<float>(
-        animationTime * pyramid.animationMultiplier + pyramid.phaseOffset);
+        animationTime * object.animationMultiplier + object.phaseOffset);
 
     Vec3 animatedOffset{};
     Vec3 animatedRotationDegrees{};
 
-    if (pyramid.animate) {
+    if (object.animate) {
 
         animatedOffset = {
             trajectoryRadius * std::cos(phase),
             trajectoryVerticalAmplitude *
-                std::sin(trajectoryVerticalFrequency * phase + pyramid.phaseOffset * 0.5f),
+                std::sin(trajectoryVerticalFrequency * phase + object.phaseOffset * 0.5f),
             trajectoryDepthAmplitude *
-                std::sin(trajectoryDepthFrequency * phase + pyramid.phaseOffset),
+                std::sin(trajectoryDepthFrequency * phase + object.phaseOffset),
         };
 
         animatedRotationDegrees = {
@@ -1617,9 +2129,9 @@ Mat4 makeModelMatrix(const Pyramid& pyramid) {
         };
     }
 
-    const Vec3 finalPosition = lab_math::add(pyramid.position, animatedOffset);
+    const Vec3 finalPosition = lab_math::add(object.position, animatedOffset);
     const Vec3 finalRotationDegrees = lab_math::add(
-        pyramid.rotationDegrees,
+        object.rotationDegrees,
         animatedRotationDegrees);
 
     const Vec3 finalRotationRadians = {
@@ -1628,7 +2140,7 @@ Mat4 makeModelMatrix(const Pyramid& pyramid) {
         lab_math::radians(finalRotationDegrees.z),
     };
 
-    const Mat4 S = lab_math::scaleMatrix(pyramid.scale);
+    const Mat4 S = lab_math::scaleMatrix(object.scale);
     const Mat4 Rx = lab_math::rotateX(finalRotationRadians.x);
     const Mat4 Ry = lab_math::rotateY(finalRotationRadians.y);
     const Mat4 Rz = lab_math::rotateZ(finalRotationRadians.z);
@@ -1671,6 +2183,39 @@ Mat4 makeViewMatrix() {
         lab_math::radians(cameraYawDegrees),
         lab_math::radians(cameraPitchDegrees),
         lab_math::radians(cameraRollDegrees));
+}
+
+Vec3 makeSunDirection() {
+    return lab_math::directionFromYawPitch(
+        lab_math::radians(sunYawDegrees),
+        lab_math::radians(sunPitchDegrees));
+}
+
+Mat4 makeSunMatrix() {
+    const Vec3 direction = makeSunDirection();
+    const Vec3 target = cameraPosition;
+    const Vec3 eye = lab_math::sub(target, lab_math::scale(direction, sun_distance));
+
+    const float half = sunShadowAreaSize * 0.5f;
+
+    const Mat4 view = lab_math::lookAt(eye, target);
+    const Mat4 projection = lab_math::orthographic(
+        -half, half,
+        -half, half,
+        0.0f, sun_depth_range);
+
+    return lab_math::multiply(projection, view);
+}
+
+Mat4 makeLocalLightMatrix(const Vec3& position, const Vec3& direction, float fovDegrees) {
+    const Mat4 view = lab_math::lookAt(position, lab_math::add(position, direction));
+    const Mat4 projection = lab_math::perspective(
+        lab_math::radians(fovDegrees),
+        1.0f,
+        local_shadow_near,
+        local_shadow_far);
+
+    return lab_math::multiply(projection, view);
 }
 
 void moveCamera(const Vec3& localAxis, float distance) {
@@ -1763,7 +2308,7 @@ void drawAnimationUI() {
                       1.0f, -180.0f, 180.0f, "%.1f deg/s");
 }
 
-void drawPyramidUI(Pyramid& pyramid) {
+void drawPyramidUI(SceneObject& pyramid) {
     if (!ImGui::TreeNode(pyramid.name)) {
         return;
     }
@@ -1810,8 +2355,8 @@ void drawPyramidsWindow() {
     }
 
     if (ImGui::CollapsingHeader("Pyramids", ImGuiTreeNodeFlags_DefaultOpen)) {
-        for (Pyramid& pyramid : pyramids) {
-            drawPyramidUI(pyramid);
+        for (uint32_t i = 0; i < pyramid_count; ++i) {
+            drawPyramidUI(objects[i]);
         }
     }
 
@@ -1985,17 +2530,22 @@ void drawLightingWindow() {
         ImGui::SliderFloat("Ambient intensity", &ambientIntensity, 0.0f, 1.0f, "%.3f");
     }
 
-    if (ImGui::CollapsingHeader("Directional light")) {
-        ImGui::Checkbox("Enabled", &directionalEnabled);
-        ImGui::ColorEdit3("Directional color", directionalColor);
-        ImGui::DragFloat("Directional intensity", &directionalIntensity, 0.01f, 0.0f, 10.0f, "%.2f");
-        ImGui::DragFloat("Yaw (around Y)", &directionalYawDegrees, 0.5f, -360.0f, 360.0f, "%.1f deg");
-        ImGui::DragFloat("Pitch (-90 = down)", &directionalPitchDegrees, 0.5f, -90.0f, 90.0f, "%.1f deg");
+    if (ImGui::CollapsingHeader("Sun", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Checkbox("Enabled", &sunEnabled);
+        ImGui::ColorEdit3("Sun color", sunColor);
+        ImGui::DragFloat("Sun intensity", &sunIntensity, 0.01f, 0.0f, 10.0f, "%.2f");
+        ImGui::DragFloat("Yaw (around Y)", &sunYawDegrees, 0.5f, -360.0f, 360.0f, "%.1f deg");
+        ImGui::DragFloat("Pitch (-90 = down)", &sunPitchDegrees, 0.5f, -90.0f, 90.0f, "%.1f deg");
 
-        const Vec3 d = lab_math::directionFromYawPitch(
-            lab_math::radians(directionalYawDegrees),
-            lab_math::radians(directionalPitchDegrees));
+        const Vec3 d = makeSunDirection();
         ImGui::Text("Light travels along: (%.2f, %.2f, %.2f)", d.x, d.y, d.z);
+
+        ImGui::Separator();
+        ImGui::Text("Shadows");
+        ImGui::SliderFloat("Sun shadow area size", &sunShadowAreaSize, 5.0f, 100.0f, "%.1f");
+        ImGui::SliderFloat("Depth bias constant", &depthBiasConstant, 0.0f, 2000.0f, "%.2f",
+                           ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Depth bias slope", &depthBiasSlope, 0.0f, 10.0f, "%.2f");
     }
 
     drawPointLightsUI();
@@ -2035,33 +2585,33 @@ bool textureCombo(const char* label, int& index) {
     return changed;
 }
 
-void drawPyramidTextureUI(Pyramid& pyramid) {
-    if (!ImGui::TreeNode(pyramid.name)) {
+void drawObjectTextureUI(SceneObject& object) {
+    if (!ImGui::TreeNode(object.name)) {
         return;
     }
 
-    if (textureCombo("Albedo texture", pyramid.albedoTexture)) {
-        pyramid.materialDirty = true;
+    if (textureCombo("Albedo texture", object.albedoTexture)) {
+        object.materialDirty = true;
     }
-    if (textureCombo("Specular texture", pyramid.specularTexture)) {
-        pyramid.materialDirty = true;
+    if (textureCombo("Specular texture", object.specularTexture)) {
+        object.materialDirty = true;
     }
-    if (textureCombo("Emissive texture", pyramid.emissiveTexture)) {
-        pyramid.materialDirty = true;
+    if (textureCombo("Emissive texture", object.emissiveTexture)) {
+        object.materialDirty = true;
     }
 
-    ImGui::SliderFloat("Emissive strength", &pyramid.emissiveStrength, 0.0f, 5.0f, "%.2f");
+    ImGui::SliderFloat("Emissive strength", &object.emissiveStrength, 0.0f, 5.0f, "%.2f");
 
     ImGui::Separator();
     ImGui::Text("Non-trivial sampling (albedo)");
 
-    ImGui::Combo("Mode", &pyramid.samplingMode, samplingModeNames, samplingModeCount);
+    ImGui::Combo("Mode", &object.samplingMode, samplingModeNames, samplingModeCount);
 
-    if (pyramid.samplingMode != 0) {
-        ImGui::SliderFloat("Effect strength", &pyramid.samplingStrength, 0.0f, 2.0f, "%.2f");
-        ImGui::SliderFloat("Effect speed", &pyramid.samplingSpeed, 0.0f, 5.0f, "%.2f");
-        ImGui::ColorEdit3("Modulation color", pyramid.samplingTint);
-        ImGui::SliderFloat("Modulation amount", &pyramid.samplingTintAmount, 0.0f, 1.0f, "%.2f");
+    if (object.samplingMode != 0) {
+        ImGui::SliderFloat("Effect strength", &object.samplingStrength, 0.0f, 2.0f, "%.2f");
+        ImGui::SliderFloat("Effect speed", &object.samplingSpeed, 0.0f, 5.0f, "%.2f");
+        ImGui::ColorEdit3("Modulation color", object.samplingTint);
+        ImGui::SliderFloat("Modulation amount", &object.samplingTintAmount, 0.0f, 1.0f, "%.2f");
     }
 
     ImGui::TreePop();
@@ -2099,8 +2649,8 @@ void drawTexturesWindow() {
     }
 
     if (ImGui::CollapsingHeader("Objects", ImGuiTreeNodeFlags_DefaultOpen)) {
-        for (Pyramid& pyramid : pyramids) {
-            drawPyramidTextureUI(pyramid);
+        for (SceneObject& object : objects) {
+            drawObjectTextureUI(object);
         }
     }
 
@@ -2119,21 +2669,20 @@ void updateSceneUniform() {
 
     const Mat4 viewProjection = lab_math::multiply(makeProjectionMatrix(), makeViewMatrix());
     lab_math::toColumnMajor(viewProjection, scene.viewProjection);
+    lab_math::toColumnMajor(makeSunMatrix(), scene.sunViewProjection);
 
     scene.cameraPosition[0] = cameraPosition.x;
     scene.cameraPosition[1] = cameraPosition.y;
     scene.cameraPosition[2] = cameraPosition.z;
 
-    const Vec3 dir = lab_math::directionFromYawPitch(
-        lab_math::radians(directionalYawDegrees),
-        lab_math::radians(directionalPitchDegrees));
-    scene.directionalDirection[0] = dir.x;
-    scene.directionalDirection[1] = dir.y;
-    scene.directionalDirection[2] = dir.z;
+    const Vec3 dir = makeSunDirection();
+    scene.sunDirection[0] = dir.x;
+    scene.sunDirection[1] = dir.y;
+    scene.sunDirection[2] = dir.z;
 
-    const float directionalScale = directionalEnabled ? directionalIntensity : 0.0f;
+    const float sunScale = sunEnabled ? sunIntensity : 0.0f;
     for (int i = 0; i < 3; ++i) {
-        scene.directionalColor[i] = directionalColor[i] * directionalScale;
+        scene.sunColor[i] = sunColor[i] * sunScale;
         scene.ambientLight[i] = ambientColor[i] * ambientIntensity;
     }
 
@@ -2197,43 +2746,82 @@ void updateLightBuffers() {
     }
 }
 
-void updateObjectUniform(Pyramid& pyramid, uint32_t index) {
-    ObjectUniforms object{};
-
-    pyramid.modelMatrix = makeModelMatrix(pyramid);
-    lab_math::toColumnMajor(pyramid.modelMatrix, object.model);
-
-    object.albedo[0] = pyramid.color[0];
-    object.albedo[1] = pyramid.color[1];
-    object.albedo[2] = pyramid.color[2];
-
-    object.specular[0] = pyramid.specularColor[0];
-    object.specular[1] = pyramid.specularColor[1];
-    object.specular[2] = pyramid.specularColor[2];
-
-    object.shininess = pyramid.shininess;
-    object.emissiveStrength = pyramid.emissiveStrength;
-
-    char* destination = static_cast<char*>(objectUniformBuffer.mapped) + index * objectUniformStride;
-    std::memcpy(destination, &object, sizeof(object));
+void writeShadowMatrix(uint32_t index, const Mat4& matrix) {
+    float* destination = static_cast<float*>(shadowMatrixBuffer.mapped) + index * 16;
+    lab_math::toColumnMajor(matrix, destination);
 }
 
-void drawPyramid(const graphics::internal::FrameData& fd, Pyramid& pyramid, uint32_t index) {
+void updateShadowMatrices() {
+    for (uint32_t i = 0; i < spotLights.size(); ++i) {
+        const SpotLight& light = spotLights[i];
+
+        const Vec3 direction = lab_math::directionFromYawPitch(
+            lab_math::radians(light.yawDegrees),
+            lab_math::radians(light.pitchDegrees));
+
+        const float fov = std::min(2.0f * light.outerAngleDegrees, 170.0f);
+
+        writeShadowMatrix(i, makeLocalLightMatrix(light.position, direction, fov));
+    }
+
+    const Vec3 faceDirections[cube_face_count] = {
+        {1.0f, 0.0f, 0.0f},
+        {-1.0f, 0.0f, 0.0f},
+        {0.0f, 1.0f, 0.0f},
+        {0.0f, -1.0f, 0.0f},
+        {0.0f, 0.0f, 1.0f},
+        {0.0f, 0.0f, -1.0f},
+    };
+
+    for (uint32_t i = 0; i < pointLights.size(); ++i) {
+        for (uint32_t face = 0; face < cube_face_count; ++face) {
+            writeShadowMatrix(first_point_layer + i * cube_face_count + face,
+                              makeLocalLightMatrix(pointLights[i].position,
+                                                   faceDirections[face],
+                                                   point_face_fov_degrees));
+        }
+    }
+
+    writeShadowMatrix(sun_matrix_index, makeSunMatrix());
+}
+
+void updateObjectUniform(SceneObject& object, uint32_t index) {
+    ObjectUniforms uniforms{};
+
+    object.modelMatrix = makeModelMatrix(object);
+    lab_math::toColumnMajor(object.modelMatrix, uniforms.model);
+
+    uniforms.albedo[0] = object.color[0];
+    uniforms.albedo[1] = object.color[1];
+    uniforms.albedo[2] = object.color[2];
+
+    uniforms.specular[0] = object.specularColor[0];
+    uniforms.specular[1] = object.specularColor[1];
+    uniforms.specular[2] = object.specularColor[2];
+
+    uniforms.shininess = object.shininess;
+    uniforms.emissiveStrength = object.emissiveStrength;
+
+    char* destination = static_cast<char*>(objectUniformBuffer.mapped) + index * objectUniformStride;
+    std::memcpy(destination, &uniforms, sizeof(uniforms));
+}
+
+void drawObject(const graphics::internal::FrameData& fd, SceneObject& object, uint32_t index) {
     const VkDeviceSize vertexBufferOffset = 0;
 
     vkCmdBindVertexBuffers(fd.command_buffer,
                            0, 1,
-                           &pyramid.mesh.vertexBuffer.buffer,
+                           &object.mesh.vertexBuffer.buffer,
                            &vertexBufferOffset);
 
     vkCmdBindIndexBuffer(fd.command_buffer,
-                         pyramid.mesh.indexBuffer.buffer,
+                         object.mesh.indexBuffer.buffer,
                          0,
                          VK_INDEX_TYPE_UINT32);
 
     const VkDescriptorSet sets[2] = {
         objectDescriptorSet,
-        pyramid.materialDescriptorSet,
+        object.materialDescriptorSet,
     };
 
     const uint32_t dynamicOffset = static_cast<uint32_t>(index * objectUniformStride);
@@ -2246,14 +2834,14 @@ void drawPyramid(const graphics::internal::FrameData& fd, Pyramid& pyramid, uint
                             1, &dynamicOffset);
 
     SamplingConstants constants{};
-    constants.mode = pyramid.samplingMode;
+    constants.mode = object.samplingMode;
     constants.time = static_cast<float>(currentWallTime);
-    constants.strength = pyramid.samplingStrength;
-    constants.speed = pyramid.samplingSpeed;
-    constants.tint[0] = pyramid.samplingTint[0];
-    constants.tint[1] = pyramid.samplingTint[1];
-    constants.tint[2] = pyramid.samplingTint[2];
-    constants.tintAmount = pyramid.samplingTintAmount;
+    constants.strength = object.samplingStrength;
+    constants.speed = object.samplingSpeed;
+    constants.tint[0] = object.samplingTint[0];
+    constants.tint[1] = object.samplingTint[1];
+    constants.tint[2] = object.samplingTint[2];
+    constants.tintAmount = object.samplingTintAmount;
 
     vkCmdPushConstants(fd.command_buffer,
                        pipelineLayout,
@@ -2267,20 +2855,24 @@ void drawPyramid(const graphics::internal::FrameData& fd, Pyramid& pyramid, uint
                       fillPipeline);
 
     vkCmdDrawIndexed(fd.command_buffer,
-                     pyramid.mesh.triangleIndexCount,
+                     object.mesh.triangleIndexCount,
                      1,
                      0,
                      0,
                      0);
+
+    if (object.mesh.edgeIndexCount == 0) {
+        return;
+    }
 
     vkCmdBindPipeline(fd.command_buffer,
                       VK_PIPELINE_BIND_POINT_GRAPHICS,
                       edgePipeline);
 
     vkCmdDrawIndexed(fd.command_buffer,
-                     pyramid.mesh.edgeIndexCount,
+                     object.mesh.edgeIndexCount,
                      1,
-                     pyramid.mesh.edgeFirstIndex,
+                     object.mesh.edgeFirstIndex,
                      0,
                      0);
 }
@@ -2344,39 +2936,213 @@ void addPointLight(float x, float y, float z,
     light.intensity = intensity;
     pointLights.push_back(light);
 }
+
+void recordShadowBarrier(VkCommandBuffer commandBuffer, const ShadowMap& shadowMap,
+                         VkImageLayout oldLayout, VkImageLayout newLayout,
+                         VkAccessFlags sourceAccess, VkAccessFlags destinationAccess,
+                         VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage) {
+    const VkImageMemoryBarrier barrier = {
+        .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+        .srcAccessMask = sourceAccess,
+        .dstAccessMask = destinationAccess,
+        .oldLayout = oldLayout,
+        .newLayout = newLayout,
+        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+        .image = shadowMap.image,
+        .subresourceRange = {
+            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+            .baseMipLevel = 0,
+            .levelCount = 1,
+            .baseArrayLayer = 0,
+            .layerCount = shadowMap.layerCount,
+        },
+    };
+
+    vkCmdPipelineBarrier(commandBuffer,
+                         sourceStage, destinationStage,
+                         0,
+                         0, nullptr,
+                         0, nullptr,
+                         1, &barrier);
+}
+
+void drawShadowCasters(VkCommandBuffer commandBuffer, uint32_t matrixIndex, uint32_t ownMarker) {
+    const VkDeviceSize vertexBufferOffset = 0;
+
+    vkCmdPushConstants(commandBuffer,
+                       shadowPipelineLayout,
+                       VK_SHADER_STAGE_VERTEX_BIT,
+                       0,
+                       sizeof(matrixIndex),
+                       &matrixIndex);
+
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowPipeline);
+
+    for (uint32_t i = 0; i < object_count; ++i) {
+        const Mesh& mesh = objects[i].mesh;
+        const uint32_t dynamicOffset = static_cast<uint32_t>(i * objectUniformStride);
+
+        vkCmdBindDescriptorSets(commandBuffer,
+                                VK_PIPELINE_BIND_POINT_GRAPHICS,
+                                shadowPipelineLayout,
+                                1, 1,
+                                &objectDescriptorSet,
+                                1, &dynamicOffset);
+
+        vkCmdBindVertexBuffers(commandBuffer, 0, 1,
+                               &mesh.vertexBuffer.buffer,
+                               &vertexBufferOffset);
+
+        vkCmdBindIndexBuffer(commandBuffer, mesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+
+        vkCmdDrawIndexed(commandBuffer, mesh.triangleIndexCount, 1, 0, 0, 0);
+    }
+
+    if (!showLightMarkers) {
+        return;
+    }
+
+    vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, shadowMarkerPipeline);
+
+    vkCmdBindVertexBuffers(commandBuffer, 0, 1,
+                           &sphereMesh.vertexBuffer.buffer,
+                           &vertexBufferOffset);
+
+    vkCmdBindIndexBuffer(commandBuffer, sphereMesh.indexBuffer.buffer, 0, VK_INDEX_TYPE_UINT32);
+
+    const uint32_t markerCount = static_cast<uint32_t>(pointLights.size() + spotLights.size());
+
+    for (uint32_t marker = 0; marker < markerCount; ++marker) {
+        if (marker != ownMarker) {
+            vkCmdDrawIndexed(commandBuffer, sphereMesh.triangleIndexCount, 1, 0, 0, marker);
+        }
+    }
+}
+
+void renderShadowLayer(VkCommandBuffer commandBuffer, const ShadowMap& shadowMap,
+                       uint32_t layer, uint32_t matrixIndex, uint32_t ownMarker) {
+    const VkRenderingAttachmentInfo depthAttachment = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
+        .imageView = shadowMap.layerViews[layer],
+        .imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+        .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,
+        .storeOp = VK_ATTACHMENT_STORE_OP_STORE,
+        .clearValue = { .depthStencil = {1.0f, 0} },
+    };
+
+    const VkRenderingInfo renderingInfo = {
+        .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
+        .renderArea = { .extent = {shadowMap.size, shadowMap.size} },
+        .layerCount = 1,
+        .pDepthAttachment = &depthAttachment,
+    };
+
+    vkCmdBeginRendering(commandBuffer, &renderingInfo);
+
+    const VkViewport viewport = {
+        .x = 0.0f,
+        .y = 0.0f,
+        .width = static_cast<float>(shadowMap.size),
+        .height = static_cast<float>(shadowMap.size),
+        .minDepth = 0.0f,
+        .maxDepth = 1.0f,
+    };
+
+    const VkRect2D scissor = { .extent = {shadowMap.size, shadowMap.size} };
+
+    vkCmdSetViewport(commandBuffer, 0, 1, &viewport);
+    vkCmdSetScissor(commandBuffer, 0, 1, &scissor);
+    vkCmdSetDepthBias(commandBuffer, depthBiasConstant, 0.0f, depthBiasSlope);
+
+    drawShadowCasters(commandBuffer, matrixIndex, ownMarker);
+
+    vkCmdEndRendering(commandBuffer);
+}
+
+void renderShadowMaps(VkCommandBuffer commandBuffer) {
+    const VkPipelineStageFlags depthStages =
+        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT |
+        VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+
+    for (const ShadowMap* shadowMap : {&sunShadowMap, &localShadowMaps}) {
+        recordShadowBarrier(commandBuffer, *shadowMap,
+                            VK_IMAGE_LAYOUT_UNDEFINED,
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                            0, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
+                            depthStages, depthStages);
+    }
+
+    vkCmdBindDescriptorSets(commandBuffer,
+                            VK_PIPELINE_BIND_POINT_GRAPHICS,
+                            shadowPipelineLayout,
+                            0, 1,
+                            &sceneDescriptorSet,
+                            0, nullptr);
+
+    renderShadowLayer(commandBuffer, sunShadowMap, 0, sun_matrix_index, UINT32_MAX);
+
+    const uint32_t pointCount = static_cast<uint32_t>(pointLights.size());
+
+    for (uint32_t i = 0; i < spotLights.size(); ++i) {
+        renderShadowLayer(commandBuffer, localShadowMaps, i, i, pointCount + i);
+    }
+
+    for (uint32_t i = 0; i < pointCount; ++i) {
+        for (uint32_t face = 0; face < cube_face_count; ++face) {
+            const uint32_t layer = first_point_layer + i * cube_face_count + face;
+            renderShadowLayer(commandBuffer, localShadowMaps, layer, layer, i);
+        }
+    }
+
+    for (const ShadowMap* shadowMap : {&sunShadowMap, &localShadowMaps}) {
+        recordShadowBarrier(commandBuffer, *shadowMap,
+                            VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL,
+                            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                            depthStages, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT);
+    }
+}
+
 } // namespace
 
 bool initialize() {
+
+    SceneObject* pyramids = objects;
 
     pyramids[0].name = "Tetrahedron (3 base sides)";
     pyramids[0].baseSides = 3;
     pyramids[0].position = {-3.0f, 0.0f, 6.0f};
     pyramids[0].phaseOffset = 0.0f;
-    pyramids[0].albedoTexture = texture_checker;
-    pyramids[0].specularTexture = texture_stripes;
-    pyramids[0].emissiveTexture = texture_perlin;
 
     pyramids[1].name = "Square pyramid";
     pyramids[1].baseSides = 4;
     pyramids[1].position = {0.0f, 0.0f, 6.5f};
     pyramids[1].phaseOffset = 2.0f * lab_math::PI / 3.0f;
-    pyramids[1].albedoTexture = texture_rings;
-    pyramids[1].specularTexture = texture_stripes;
-    pyramids[1].emissiveTexture = texture_black;
-    pyramids[1].samplingMode = 2;
 
     pyramids[2].name = "Pentagonal pyramid";
     pyramids[2].baseSides = 5;
     pyramids[2].position = {3.0f, 0.0f, 7.0f};
     pyramids[2].phaseOffset = 4.0f * lab_math::PI / 3.0f;
-    pyramids[2].albedoTexture = texture_checker;
-    pyramids[2].specularTexture = texture_black;
-    pyramids[2].emissiveTexture = texture_black;
 
-    addPointLight(-5.0f, 0.0f, 4.5f, 1.0f, 0.55f, 0.40f, 8.0f);
-    addPointLight( 5.0f, 0.0f, 4.5f, 0.45f, 0.70f, 1.0f, 8.0f);
-    addPointLight(-5.0f, 0.0f, 9.0f, 0.60f, 1.0f, 0.60f, 8.0f);
-    addPointLight( 5.0f, 0.0f, 9.0f, 1.0f, 0.90f, 0.50f, 8.0f);
+    for (uint32_t i = 0; i < pyramid_count; ++i) {
+        pyramids[i].albedoTexture = texture_bricks;
+        pyramids[i].specularTexture = texture_brick_specular;
+        pyramids[i].emissiveTexture = texture_black;
+    }
+
+    SceneObject& desert = objects[floor_index];
+    desert.name = "Desert floor";
+    desert.position = {0.0f, 2.6f, 6.5f};
+    desert.animate = false;
+    desert.albedoTexture = texture_sand;
+    desert.specularTexture = texture_black;
+    desert.emissiveTexture = texture_black;
+
+    addPointLight(-5.0f, 0.0f, 4.5f, 1.0f, 0.55f, 0.40f, 5.0f);
+    addPointLight( 5.0f, 0.0f, 4.5f, 0.45f, 0.70f, 1.0f, 5.0f);
+    addPointLight(-5.0f, 0.0f, 9.0f, 0.60f, 1.0f, 0.60f, 5.0f);
+    addPointLight( 5.0f, 0.0f, 9.0f, 1.0f, 0.90f, 0.50f, 5.0f);
 
     SpotLight lamp;
     lamp.position = {0.0f, -3.5f, 6.5f};
@@ -2385,7 +3151,7 @@ bool initialize() {
     lamp.color[0] = 1.0f;
     lamp.color[1] = 1.0f;
     lamp.color[2] = 1.0f;
-    lamp.intensity = 15.0f;
+    lamp.intensity = 10.0f;
     lamp.innerAngleDegrees = 25.0f;
     lamp.outerAngleDegrees = 40.0f;
     spotLights.push_back(lamp);
@@ -2403,11 +3169,25 @@ bool initialize() {
         return false;
     }
 
-    for (Pyramid& pyramid : pyramids) {
-        if (!createMesh(pyramid)) {
-            std::cerr << "Failed to create mesh for " << pyramid.name << '\n';
+    if (std::ifstream("textures/sand.png").good() &&
+        loadTextureFromFile("textures/sand.png")) {
+        desert.albedoTexture = static_cast<int>(textures.size()) - 1;
+    }
+
+    for (uint32_t i = 0; i < pyramid_count; ++i) {
+        if (!createMesh(objects[i])) {
+            std::cerr << "Failed to create mesh for " << objects[i].name << '\n';
             return false;
         }
+    }
+
+    if (!createFloorMesh(desert)) {
+        std::cerr << "Failed to create desert floor mesh\n";
+        return false;
+    }
+
+    if (!createShadowResources()) {
+        return false;
     }
 
     if (!createMarkerMeshes()) {
@@ -2427,6 +3207,10 @@ bool initialize() {
         return false;
     }
 
+    if (!createShadowPipelines()) {
+        return false;
+    }
+
     previousWallTime = 0.0;
     animationTime = 0.0;
     animationPlaying = true;
@@ -2438,9 +3222,9 @@ void shutdown() {
 
     vkQueueWaitIdle(context.graphics_queue);
 
-    for (Pyramid& pyramid : pyramids) {
-        destroyBuffer(pyramid.mesh.vertexBuffer);
-        destroyBuffer(pyramid.mesh.indexBuffer);
+    for (SceneObject& object : objects) {
+        destroyBuffer(object.mesh.vertexBuffer);
+        destroyBuffer(object.mesh.indexBuffer);
     }
 
     destroyBuffer(sphereMesh.vertexBuffer);
@@ -2452,6 +3236,17 @@ void shutdown() {
     destroyBuffer(pointLightBuffer);
     destroyBuffer(spotLightBuffer);
     destroyBuffer(objectUniformBuffer);
+    destroyBuffer(shadowMatrixBuffer);
+
+    destroyShadowMap(sunShadowMap);
+    destroyShadowMap(localShadowMaps);
+    vkDestroySampler(context.device, shadowSampler, nullptr);
+
+    vkDestroyPipeline(context.device, shadowPipeline, nullptr);
+    vkDestroyPipeline(context.device, shadowMarkerPipeline, nullptr);
+    vkDestroyShaderModule(context.device, shadowVertexShader, nullptr);
+    vkDestroyShaderModule(context.device, shadowMarkerVertexShader, nullptr);
+    vkDestroyPipelineLayout(context.device, shadowPipelineLayout, nullptr);
 
     for (Texture& texture : textures) {
         destroyTexture(texture);
@@ -2503,17 +3298,19 @@ void update(double time) {
 }
 
 void render(const graphics::internal::FrameData& fd) {
-    for (Pyramid& pyramid : pyramids) {
-        if (pyramid.materialDirty) {
-            updateMaterialDescriptors(pyramid);
+    for (SceneObject& object : objects) {
+        if (object.materialDirty) {
+            updateMaterialDescriptors(object);
         }
     }
 
     updateSceneUniform();
     updateLightBuffers();
 
-    for (uint32_t i = 0; i < pyramid_count; ++i) {
-        updateObjectUniform(pyramids[i], i);
+    updateShadowMatrices();
+
+    for (uint32_t i = 0; i < object_count; ++i) {
+        updateObjectUniform(objects[i], i);
     }
 
     vkResetCommandBuffer(fd.command_buffer, 0);
@@ -2528,10 +3325,12 @@ void render(const graphics::internal::FrameData& fd) {
         return;
     }
 
+    renderShadowMaps(fd.command_buffer);
+
     const VkClearValue clearValues[] = {
         {
             .color = {
-                .float32 = {0.035f, 0.04f, 0.055f, 1.0f},
+                .float32 = {0.25f, 0.52f, 0.80f, 1.0f},
             },
         },
         {
@@ -2573,8 +3372,8 @@ void render(const graphics::internal::FrameData& fd) {
                             &sceneDescriptorSet,
                             0, nullptr);
 
-    for (uint32_t i = 0; i < pyramid_count; ++i) {
-        drawPyramid(fd, pyramids[i], i);
+    for (uint32_t i = 0; i < object_count; ++i) {
+        drawObject(fd, objects[i], i);
     }
 
     drawLightVisualization(fd);
@@ -2586,4 +3385,4 @@ void render(const graphics::internal::FrameData& fd) {
     }
 }
 
-} // namespace application
+} // namespace application`

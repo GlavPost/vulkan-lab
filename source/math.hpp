@@ -218,4 +218,31 @@ inline Vec3 directionFromYawPitch(float yaw, float pitch) {
     };
 }
 
+inline Mat4 lookAt(const Vec3& eye, const Vec3& target) {
+    const Vec3 forward = normalize(sub(target, eye));
+    const Vec3 helper = std::fabs(forward.y) < 0.99f ? Vec3{0.0f, 1.0f, 0.0f}
+                                                     : Vec3{0.0f, 0.0f, 1.0f};
+    const Vec3 right = normalize(cross(helper, forward));
+    const Vec3 down = cross(forward, right);
+
+    Mat4 result = identity();
+
+    result.m[0][0] = right.x;
+    result.m[0][1] = right.y;
+    result.m[0][2] = right.z;
+    result.m[0][3] = -dot(right, eye);
+
+    result.m[1][0] = down.x;
+    result.m[1][1] = down.y;
+    result.m[1][2] = down.z;
+    result.m[1][3] = -dot(down, eye);
+
+    result.m[2][0] = forward.x;
+    result.m[2][1] = forward.y;
+    result.m[2][2] = forward.z;
+    result.m[2][3] = -dot(forward, eye);
+
+    return result;
+}
+
 } // namespace lab_math

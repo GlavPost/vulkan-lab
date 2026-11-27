@@ -117,6 +117,8 @@ if(GLSLC_FOUND)
 	compile_shader(marker.vert)
 	compile_shader(marker.frag)
 	compile_shader(cone.vert)
+	compile_shader(shadow.vert)
+	compile_shader(shadow_marker.vert)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)

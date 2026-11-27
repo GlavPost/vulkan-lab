@@ -2,9 +2,10 @@
 
 layout(std140, set = 0, binding = 0) uniform SceneUniforms {
     mat4  view_projection;
+    mat4  sun_view_projection;
     vec3  camera_position;
-    vec3  directional_light_direction;
-    vec3  directional_light_color;
+    vec3  sun_direction;
+    vec3  sun_color;
     vec3  ambient_light;
     uint  point_light_count;
     uint  spot_light_count;
@@ -30,12 +31,14 @@ layout(location = 0) out vec3 outWorldPosition;
 layout(location = 1) out vec3 outWorldNormal;
 layout(location = 2) out vec3 outHeatColor;
 layout(location = 3) out vec2 outUV;
+layout(location = 4) out vec4 outSunShadowPosition;
 
 void main() {
     vec4 worldPosition = objectUniforms.model * vec4(inPosition, 1.0);
     outWorldPosition = worldPosition.xyz;
     outWorldNormal = transpose(inverse(mat3(objectUniforms.model))) * inNormal;
     outUV = inUV;
+    outSunShadowPosition = scene_uniforms.sun_view_projection * worldPosition;
 
     float u = clamp(
         (worldPosition.x - scene_uniforms.heatmap_bounds.x) /

@@ -2,9 +2,10 @@
 
 layout(std140, set = 0, binding = 0) uniform SceneUniforms {
     mat4  view_projection;
+    mat4  sun_view_projection;
     vec3  camera_position;
-    vec3  directional_light_direction;
-    vec3  directional_light_color;
+    vec3  sun_direction;
+    vec3  sun_color;
     vec3  ambient_light;
     uint  point_light_count;
     uint  spot_light_count;
